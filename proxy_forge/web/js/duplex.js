@@ -5,13 +5,15 @@ const PRESETS = { "auto-long": { mode: "auto", flip: "long" }, "manual-long": { 
 
 export const opts = () => ({ mode: $("d-mode").value, flip: $("d-flip").value, rev: $("d-rev").checked, split: $("d-split").checked, dx: parseFloat($("d-dx").value) || 0, dy: parseFloat($("d-dy").value) || 0 });
 
-// The Press page's layout values: the gap between cards and how far a back runs past its cut (both mm).
+// The Press page's layout values: the gap between cards, how far a picture runs past its cut (both mm; bleed is 0 when switched off), and whether cut lines are drawn.
 const mmInput = (id, dflt) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? Math.max(0, v) : dflt; };
-export const layout = () => ({ gap: mmInput("p-gap", 0), bleed: mmInput("p-bleed", 5) });
+// A die press ("Cutter") fixes the arrangement: US Letter, its own spacing, and no dashed guides (the die cuts).
+export const layout = () => ({ gap: mmInput("p-gap", 0), bleed: $("p-bleed-on").checked ? mmInput("p-bleed", 5) : 0, marks: !$("p-die").value && $("p-marks").checked, die: $("p-die").value });
+const layoutQuery = () => { const L = layout(); return `&gap=${L.gap}&bleed=${L.bleed}&marks=${L.die ? $("p-marks").checked : L.marks}&die=${L.die}`; };   // with a die the box switches the millimetre guides
 
 export function query() {
   const o = opts();
-  return o.mode === "none" ? "" : `&duplex=${o.mode}&flip=${o.flip}&reverse_backs=${o.rev}&back_dx=${o.dx}&back_dy=${o.dy}&bleed=${layout().bleed}`;
+  return o.mode === "none" ? "" : `&duplex=${o.mode}&flip=${o.flip}&reverse_backs=${o.rev}&back_dx=${o.dx}&back_dy=${o.dy}`;
 }
 
 function note() {
@@ -76,16 +78,30 @@ export function wireDuplex() {
   $("d-preset").onchange = () => { const p = PRESETS[$("d-preset").value]; if (p) { $("d-mode").value = p.mode; $("d-flip").value = p.flip; syncDuplex(); emitChange(); } };
   $("d-help").onclick = () => { $("help-body").replaceChildren(h("h2", {}, "Printing two-sided"), ...helpHtml()); $("help").showModal(); };
   $("help-close").onclick = () => $("help").close();
-  try { const g = JSON.parse(recall("layout") || "{}"); if (g.gap !== undefined) $("p-gap").value = g.gap; if (g.bleed !== undefined) $("p-bleed").value = g.bleed; } catch (_) {}
-  for (const id of ["p-gap", "p-bleed"]) $(id).oninput = () => { remember("layout", JSON.stringify(layout())); emitChange(); };
-  $("d-test").onclick = () => saveAs(`/api/duplex-test.pdf?paper=${$("p-paper").value}&flip=${$("d-flip").value}&back_dx=${opts().dx}&back_dy=${opts().dy}`, `duplex-test-${$("p-paper").value}-${$("d-flip").value}.pdf`);
+  try {
+    const g = JSON.parse(recall("layout") || "{}");
+    if (g.gap !== undefined) $("p-gap").value = g.gap;
+    if (g.bleedMm !== undefined) $("p-bleed").value = g.bleedMm;
+    if (g.bleedOn !== undefined) $("p-bleed-on").checked = g.bleedOn;
+    if (g.marks !== undefined) $("p-marks").checked = g.marks;
+    if (g.die && [...$("p-die").options].some((o) => o.value === g.die)) $("p-die").value = g.die;
+  } catch (_) {}
+  const lockDie = () => { const on = !!$("p-die").value; if (on) $("p-paper").value = "letter"; for (const id of ["p-paper", "p-gap"]) $(id).disabled = on; $("p-marks-t").textContent = on ? "mm guides (rulers + cut lines, outside the cards)" : "cut lines"; $("die-box").hidden = !on; };   // the die decides these
+  const syncLayout = () => { lockDie(); $("p-bleed").disabled = !$("p-bleed-on").checked; remember("layout", JSON.stringify({ gap: mmInput("p-gap", 0), bleedMm: mmInput("p-bleed", 5), bleedOn: $("p-bleed-on").checked, marks: $("p-marks").checked, die: $("p-die").value })); emitChange(); };
+  for (const id of ["p-gap", "p-bleed"]) $(id).oninput = syncLayout;
+  for (const id of ["p-bleed-on", "p-marks", "p-die"]) $(id).onchange = syncLayout;
+  $("p-die").addEventListener("change", () => { if ($("p-die").value && $("d-flip").value !== "short") { $("d-flip").value = "short"; syncDuplex(); emitChange(); } });   // die cards lie down: flipped on the short edge both sides are turned the same way (a long-edge flip turns the back the opposite way, which reads upside down)
+  lockDie();
+  $("p-bleed").disabled = !$("p-bleed-on").checked;
+  $("p-die-test").onclick = () => saveAs(`/api/duplex-test.pdf?paper=letter&flip=${$("d-flip").value}&back_dx=${opts().dx}&back_dy=${opts().dy}&die=${$("p-die").value}`, `die-test-${$("p-die").value}-${$("d-flip").value}.pdf`);
+  $("d-test").onclick = () => saveAs(`/api/duplex-test.pdf?paper=${$("p-paper").value}&flip=${$("d-flip").value}&back_dx=${opts().dx}&back_dy=${opts().dy}&die=${$("p-die").value}`, `duplex-test-${$("p-paper").value}-${$("d-flip").value}${$("p-die").value ? "-die" : ""}.pdf`);
   syncDuplex();
 }
 let emitChange = () => {};
 export const onDuplexChange = (fn) => { emitChange = fn; };
 
 export function download() {
-  const o = opts(), base = `/api/decks/${S.deck.id}/export.pdf?paper=${$("p-paper").value}&copies=${$("p-copies").checked}&skip_basics=${$("skip-basics").checked}&gap=${layout().gap}${query()}`;
+  const o = opts(), base = `/api/decks/${S.deck.id}/export.pdf?paper=${$("p-paper").value}&copies=${$("p-copies").checked}&skip_basics=${$("skip-basics").checked}${layoutQuery()}${query()}`;
   const name = `${S.deck.name}-${$("p-paper").value}`;
   if (o.mode === "manual" && o.split) { saveAs(base + "&part=fronts", `${name}-fronts.pdf`); setTimeout(() => saveAs(base + "&part=backs", `${name}-backs.pdf`), 600); toast("Saving the fronts and the backs as two PDFs."); }
   else saveAs(base, `${name}${o.mode === "none" ? "" : "-" + o.mode}.pdf`);

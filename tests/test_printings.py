@@ -104,6 +104,31 @@ def test_build_skips_tokens_swaps_atomically_and_keeps_sets(tmp_path):
     assert p.sets("lord")[0]["code"] == "ltr" and p.sets(set_type="masters")[0]["code"] == "cmm"
 
 
+def test_a_token_name_means_that_token_only_and_finds_every_variant_of_it(tmp_path):
+    cards = fixture() + [
+        card("Treasure", "tmh2", "3", layout="token", oid="o-treasure-b", ill="ill-t2", released="2021-06-18"),            # a second, different Treasure card
+        card("Treasure", "tmh2", "4", layout="token", oid="o-treasure-b", ill="ill-t3", released="2021-06-18"),
+        card("Vampire // Treasure", "tx", "1", layout="double_faced_token", oid=None, ill=None,
+             card_faces=[{"name": "Vampire", "oracle_id": "o-vt", "illustration_id": "i-v"}, {"name": "Treasure", "oracle_id": "o-vt", "illustration_id": "i-t"}]),
+        card("Vampire // Treasure", "tx", "2", layout="double_faced_token", oid=None, ill=None,
+             card_faces=[{"name": "Vampire", "oracle_id": "o-vt", "illustration_id": "i-v"}, {"name": "Treasure", "oracle_id": "o-vt", "illustration_id": "i-t"}]),
+        card("Vampire // Treasure", "ty", "1", layout="double_faced_token", oid=None, ill=None,
+             card_faces=[{"name": "Vampire", "oracle_id": "o-vt", "illustration_id": "i-v"}, {"name": "Treasure", "oracle_id": "o-vt", "illustration_id": "i-t"}]),
+    ]
+    for c in cards[-3:]:
+        c.pop("oracle_id")
+    p = printings.Printings(tmp_path / "printings.sqlite", transport=transport(cards))
+    p.build()
+    got = p.tokens_named("treasure")
+    assert {x["oracle_id"] for x in got} == {"o-treasure", "o-treasure-b"} and len(got) == 3      # both Treasure cards, every printing; the Vampire token is not a Treasure
+    assert not any(x["name_norm"].startswith("vampire") for x in got)
+    assert p.token_card("Treasure")["name"] == "Treasure"
+    assert {v["oracle_id"] for v in p.token_variants("Treasure")} == {"o-treasure", "o-treasure-b"}
+    assert p.tokens_named("Vampire // Treasure")[0]["name_norm"] == "vampire // treasure"
+    assert p.tokens_named("Vampire")                                                            # no token called Vampire: the face name still finds the double-faced one
+    assert len(p.tokens_named("Treasure", "o-vt")) == 6                                         # a deck's own face unit keeps its own printings too
+
+
 def test_a_failed_build_leaves_the_old_index_in_use(tmp_path):
     p = built(tmp_path)
     before = p.count()

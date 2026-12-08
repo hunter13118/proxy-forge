@@ -1,16 +1,19 @@
 // II. Three doors: Forge (AI art), Archive (the Atlas of sets), Vault (priciest). The Atlas shows every set with a coverage ring: how many of the deck's cards it holds.
 import { $, S, h, api, pic, fail, follow, emit, on, policyOf, remember, recall, toast } from "./core.js";
+import { getRank, setRank, wireRank, syncForce, fillSetList } from "./rank.js";
 
 const TYPES = [["", "All"], ["expansion", "Expansions"], ["core", "Core"], ["masters", "Masters"], ["commander", "Commander"], ["draft_innovation", "Horizons"], ["promo", "Promos"], ["box", "Secret Lair"], ["token", "Tokens"]];
 let chain = [];
 let q = "", type = "", year = 0, shown = 60;
 let door = recall("door") || "forge";
+let atlasOpen = recall("atlas-open") !== "0";                         // the long list of sets can be folded away; the choice is kept
 
 export function showDoor(name) {
   door = name; remember("door", name);
   for (const b of document.querySelectorAll(".door")) b.classList.toggle("on", b.dataset.door === name);
   for (const n of ["forge", "archive", "vault"]) $("door-" + n).hidden = n !== name;
   if (name === "archive") loadAtlas();
+  if (name === "vault" && !S.sets) api("/api/sets").then((x) => { S.sets = x; fillSetList(); }).catch(() => {});      // only for the set-code suggestions
   syncButtons();
 }
 
@@ -19,6 +22,7 @@ function syncButtons() {
   $("gen").disabled = !has; $("regen").disabled = !has;
   $("archive-go").disabled = !has || !(chain.length || $("o-pins").checked);
   $("vault-go").disabled = !has;
+  syncForce();
 }
 
 function readPolicyIntoControls() {
@@ -27,6 +31,7 @@ function readPolicyIntoControls() {
   $("o-treatment").value = p.treatment; $("o-fallback").value = p.fallback; $("o-print").value = p.print;
   $("o-family").checked = p.family; $("o-pins").checked = p.pins; $("o-vary").checked = p.vary_basics;
   $("v-kind").value = p.source === "budget" ? "budget" : "vault"; $("v-currency").value = p.vault.currency;
+  setRank(p.priority || []);
   $("v-foil").checked = p.vault.foil; $("v-serialized").checked = !!p.vault.serialized; $("v-scope").checked = !!p.vault.scope;
   const open = S.deck && S.deck.art_policy ? ({ forge: "forge", archive: "archive", vault: "vault", budget: "vault" })[p.source] : null;
   if (open && !S.doorTouched) showDoor(open);
@@ -34,7 +39,7 @@ function readPolicyIntoControls() {
 
 const policyFromControls = (source) => ({
   source, sets: chain, family: $("o-family").checked, treatment: $("o-treatment").value, pins: $("o-pins").checked, fallback: $("o-fallback").value,
-  vary_basics: $("o-vary").checked, print: $("o-print").value,
+  vary_basics: $("o-vary").checked, print: $("o-print").value, priority: getRank(),
   vault: { currency: $("v-currency").value, basis: "median", foil: $("v-foil").checked, serialized: $("v-serialized").checked, guard: true, scope: $("v-scope").checked },
 });
 
@@ -69,13 +74,30 @@ export async function loadAtlas() {
 }
 
 function renderTypes() {
-  $("atlas-types").replaceChildren(...TYPES.map(([v, l]) => h("button", { class: "chip" + (type === v ? " on" : ""), onclick: () => { type = v; shown = 60; renderTypes(); renderAtlas(); } }, l)));
+  $("atlas-types").replaceChildren(...TYPES.map(([v, l]) => h("button", { class: "chip" + (type === v ? " on" : ""), onclick: () => { type = v; shown = 60; setAtlasOpen(true); renderTypes(); renderAtlas(); } }, l)));
 }
 
 function visibleSets() {
   const cov = S.coverage.sets;
   const ql = q.trim().toLowerCase();
   return cov.filter((s) => (!type || s.set_type === type) && (!year || (s.released_at || "").startsWith(String(year))) && (!ql || s.name.toLowerCase().includes(ql) || s.code.includes(ql)));
+}
+
+function setAtlasOpen(open) {
+  atlasOpen = open; remember("atlas-open", open ? "1" : "0");
+  $("atlas-body").hidden = !open;
+  $("atlas-toggle").setAttribute("aria-expanded", String(open));
+  $("atlas-toggle").textContent = open ? "Hide the sets" : "Show the sets";
+  renderSummary();
+}
+
+// What the folded list still says: how many sets it holds, and the chain chosen from them.
+function renderSummary() {
+  const sum = $("atlas-sum");
+  sum.hidden = atlasOpen || !S.coverage;
+  if (sum.hidden) return;
+  const n = visibleSets().length;
+  sum.textContent = `${n} set${n === 1 ? "" : "s"} folded away` + (q.trim() || type || year ? " (filtered)" : "") + (chain.length ? ` · ${chain.length} in the chain below` : " · none chosen yet");
 }
 
 function renderRibbon() {
@@ -102,6 +124,7 @@ function setEl(s) {
 }
 
 function renderAtlas() {
+  renderSummary();
   const list = visibleSets();
   $("atlas").replaceChildren(...(list.length ? list.slice(0, shown).map(setEl) : [h("div", { class: "empty", style: "grid-column:1/-1" }, "No set matches.")]));
   $("atlas-more").hidden = list.length <= shown;
@@ -136,7 +159,10 @@ function renderChain() {
 export function wireDoors(generate) {
   for (const b of document.querySelectorAll(".door")) b.onclick = () => { S.doorTouched = true; showDoor(b.dataset.door); };
   $("o-pins").onchange = syncButtons;
-  $("atlas-q").oninput = (e) => { q = e.target.value; shown = 60; if (S.coverage) renderAtlas(); };
+  wireRank();
+  $("atlas-q").oninput = (e) => { q = e.target.value; shown = 60; if (q.trim() && !atlasOpen) setAtlasOpen(true); if (S.coverage) renderAtlas(); };
+  $("atlas-toggle").onclick = () => setAtlasOpen(!atlasOpen);
+  setAtlasOpen(atlasOpen);
   $("atlas-more").onclick = () => { shown += 90; renderAtlas(); };
   $("archive-go").onclick = () => apply("archive", `Hanging from ${chain.map((c) => c.toUpperCase()).join(" → ")}…`);
   $("vault-go").onclick = () => apply($("v-kind").value, $("v-kind").value === "budget" ? "Looking for the cheapest printings…" : "Appraising the deck…");

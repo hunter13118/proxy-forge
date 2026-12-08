@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -16,6 +17,13 @@ from PIL import Image, ImageOps
 from . import config
 
 log = logging.getLogger("studio")
+
+# How long the studio's language model stays loaded after one of proxy-forge's questions. On this PC the model holds about 11 GB of Windows commit memory (RAM + page file) while loaded, ComfyUI
+# needs 10 to 15 GB more while drawing, and the rest of the machine most of the remaining headroom: measured at 57.7 of 58.7 GB at the peak of ordinary use, and ComfyUI crashed in torch's
+# allocator (c10.dll) when an allocation failed. So the model is let go soon after a batch of questions, and at once when the prompts are written (`release`).
+KEEP = "30s"
+# what a failed request looks like when the studio or its ComfyUI went away (a crash, a restart)
+_WENT_AWAY = re.compile(r"10061|10054|refused|not answering|forcibly closed|connection (reset|aborted)|lost track", re.I)
 
 
 class StudioError(RuntimeError):
@@ -39,6 +47,7 @@ class Studio:
         self.url = (url or config.STUDIO_URL).rstrip("/")
         self.headers = {"Authorization": f"Bearer {token or config.STUDIO_TOKEN}"} if (token or config.STUDIO_TOKEN) else {}
         self._info: tuple[float, dict] | None = None
+        self.keep_alive = KEEP
 
     # ------------------------------------------------------------------------------------------------------------------------------------------------------------ plumbing
     def _call(self, method: str, path: str, *, timeout: float = 30, **kw) -> httpx.Response:
@@ -58,6 +67,17 @@ class Studio:
             self._info = (time.time(), self._call("GET", "/v1/ai", timeout=8).json())
         return self._info[1]
 
+    def lora_card(self, file: str) -> dict | None:
+        """The card of a style LoRA (its series, artist and what it was trained on: `GET /v1/loras`), found by its file or by the name its checkpoints share. None when there is none."""
+        if not file:
+            return None
+        try:
+            cards = self._call("GET", "/v1/loras", timeout=8).json().get("loras", [])
+        except StudioError:
+            cards = list((self.info().get("loras") or {}).get("cards", []))
+        stem = file.rsplit(".", 1)[0]
+        return next((c for c in cards if c.get("file") == file or stem == c.get("name") or stem.startswith(str(c.get("name") or "\0") + "-")), None)
+
     def reachable(self) -> str | None:
         """None when the studio can draw, else why not."""
         try:
@@ -70,10 +90,16 @@ class Studio:
     def chat(self, prompt: str, *, system: str = "", images: list[str] | None = None, json_mode: bool = False, temperature: float = 0.3, keep_alive: str | None = None,
              timeout: float = 240) -> dict:
         """One answer from the studio's language model (or its vision model when `images` are given, as base64). With `json_mode` the parsed object is under "json"."""
-        body = {"prompt": prompt, "system": system, "images": images or [], "json_mode": json_mode, "temperature": temperature, "timeout": timeout}
-        if keep_alive is not None:
-            body["keep_alive"] = keep_alive
+        body = {"prompt": prompt, "system": system, "images": images or [], "json_mode": json_mode, "temperature": temperature, "timeout": timeout,
+                "keep_alive": keep_alive if keep_alive is not None else self.keep_alive}
         return self._call("POST", "/v1/ai/text", json=body, timeout=timeout + 15).json()
+
+    def release(self) -> None:
+        """Lets the language model go now (it holds about 11 GB of memory the pictures need): a one-word answer with `keep_alive` 0. Never an error: the model going or staying does not matter to the caller."""
+        try:
+            self.chat("Reply with the word OK.", keep_alive="0", temperature=0, timeout=60)
+        except StudioError as e:
+            log.info("could not release the language model: %s", e)
 
     def chat_json(self, prompt: str, **kw) -> dict:
         return self.chat(prompt, json_mode=True, **kw)["json"]
@@ -116,11 +142,33 @@ class Studio:
             time.sleep(every)
         raise StudioError("the studio took too long")
 
-    def draw(self, params: dict, cancelled=lambda: False) -> Image.Image:
+    def draw(self, params: dict, cancelled=lambda: False, patience: float = 180) -> Image.Image:
+        """One picture. When the studio's ComfyUI goes away while it is being drawn (it has crashed under memory pressure and is started again by the watchdog), wait for it to come back and draw
+        again, twice at most: a crash costs a picture's time, not the card."""
+        for attempt in range(3):
+            try:
+                return self._draw_once(params, cancelled)
+            except Cancelled:
+                raise
+            except StudioError as e:
+                if attempt == 2 or not _WENT_AWAY.search(str(e)) or not self._wait_back(cancelled, patience):
+                    raise
+                log.warning("the picture model went away during a drawing (%s); it is back, drawing again", e)
+
+    def _draw_once(self, params: dict, cancelled) -> Image.Image:
         job = self._call("POST", "/v1/ai/images", json=self.image_request(params)).json()
         self.wait(job["id"], cancelled)
         r = self._call("GET", f"/v1/ai/jobs/{job['id']}/image", timeout=60)
         return Image.open(io.BytesIO(r.content)).convert("RGB")
+
+    def _wait_back(self, cancelled, patience: float, every: float = 5) -> bool:
+        """True once the studio can draw again, False when it does not within `patience` seconds or the job is cancelled."""
+        end = time.time() + patience
+        while time.time() < end and not cancelled():
+            if self.reachable() is None:
+                return True
+            time.sleep(every)
+        return False
 
     # --------------------------------------------------------------------------------------------------------------------------------------------------------------------- LoRAs
     def train(self, job, *, name: str, photos: list[Path], count_tag: str, trigger: str, steps: int) -> dict:

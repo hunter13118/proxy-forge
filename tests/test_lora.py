@@ -14,14 +14,16 @@ def test_epochs_aim_for_the_step_target():
 
 
 def test_a_lora_is_named_after_its_subject_in_the_studios_alphabet():
-    assert lora_train.lora_name({"id": "Garry-dd126"}) == "pf_garry_dd126"
+    assert lora_train.lora_name({"id": "Robin-dd126"}) == "pf_robin_dd126"
     assert len(lora_train.lora_name({"id": "x" * 200})) <= 60
 
 
 def test_triggers_go_in_after_the_quality_words_once():
     subs = [{"lora": {"trigger": "kofa"}}, {"lora": None}]
     p = prompts.with_triggers("masterpiece, best quality, 1boy, forest. A scene.", subs)
-    assert p.startswith("masterpiece, best quality, kofa, illustration, 1boy")
+    assert p.startswith("masterpiece, best quality, 1boy, kofa, illustration, forest")                # after who is in it, where Anima's captions put the names
+    q = prompts.with_triggers("masterpiece, best quality, safe, 1boy, genjitsu, @fuyuyuki, forest. A scene.", subs)
+    assert q.startswith("masterpiece, best quality, safe, 1boy, kofa, illustration, genjitsu, @fuyuyuki")
     assert prompts.with_triggers(p, subs) == p                         # not twice
     assert prompts.with_triggers("anything", [{"lora": None}]) == "anything"
 
@@ -81,3 +83,40 @@ def test_art_already_drawn_is_not_drawn_again(tmp_path, monkeypatch):
     assert a == b and len(drawn) == 1
     eng._draw(job, unit, {"lora": ""}, 832, 1216, True, [])                                          # forced
     assert len(drawn) == 2
+
+
+def test_a_picture_is_out_of_date_when_a_lora_checkpoint_strength_or_cartoon_setting_changed_since_it_was_drawn(tmp_path, monkeypatch):
+    from proxy_forge import config, store
+    from proxy_forge.engine import Engine
+    monkeypatch.setattr(config, "DATA", tmp_path / "data")
+    eng = Engine(start=False)
+    monkeypatch.setattr(eng.studio, "info", lambda fresh=False: {"picture": {"steps": 10, "cfg": 1.0, "unet": "u"}})
+    prof = store.new_profile("p")
+    store.add_subject(prof["id"], "Robin")
+    p = store.get_profile(prof["id"])
+    sid = p["subjects"][0]["id"]
+    store.update_subject(prof["id"], sid, {"lora": {"file": "g-final.safetensors", "strength": 1.0, "trigger": "tasokin", "checkpoints": ["g-final.safetensors", "g-000025.safetensors"]}})
+    d = store.new_deck("t", prof["id"], "classic", False)
+    unit = {"key": "k-0", "name": "Drake", "copies": 1, "prompt": "masterpiece, best quality, safe, 1boy, forest. A scene.", "seed": 5, "subjects": [sid], "art_shape": "portrait", "art_source": "forge", "type_line": "Token Creature — Drake", "oracle_text": "Flying"}
+
+    def drawn():
+        pr = store.get_profile(prof["id"])
+        subs = [s for s in pr["subjects"] if s["id"] == sid]
+        unit["art"] = eng.art_name(eng.graph_params(unit, pr, 832, 1216, subs))
+        store.update_deck(d["id"], lambda x: x.update(units={"k-0": dict(unit)}, order=["k-0"]))
+    drawn()
+    status = lambda: eng.ai_status(store.get_deck(d["id"]))["k-0"]
+    assert status()["stale"] is False and "g-final at 1" in status()["uses"]
+    store.update_lora(prof["id"], sid, {"file": "g-000025.safetensors"})                          # another checkpoint
+    eng._ai_seen = (None, {})
+    assert status()["stale"] is True and "g-000025 at 1" in status()["uses"]
+    drawn()
+    store.update_lora(prof["id"], sid, {"strength": 0.6})
+    eng._ai_seen = (None, {})
+    assert status()["stale"] is True
+    drawn()
+    store.update_profile(prof["id"], {"cartoon_strength": 0.1})
+    eng._ai_seen = (None, {})
+    assert status()["stale"] is True and "second pass at 0.1" in status()["uses"]
+    drawn()
+    assert status()["stale"] is False

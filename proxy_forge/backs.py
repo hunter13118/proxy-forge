@@ -33,6 +33,7 @@ FUNNY = [
     {"id": "synth", "name": "Synthwave", "blurb": "A neon sunset over a grid, 1985."},
     {"id": "d20", "name": "Twenty-sided", "blurb": "A big d20 on green felt."},
     {"id": "circuit", "name": "Circuit board", "blurb": "Green traces, solder pads, suspiciously many resistors."},
+    {"id": "milk", "name": "Milkman", "blurb": "No ink on the card: a plain white back with a cartoon milk bottle in the middle."},
 ]
 
 

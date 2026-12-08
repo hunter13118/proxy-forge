@@ -93,7 +93,12 @@ def test_words_come_back_parsed(monkeypatch):
     out = Studio("http://studio.invalid").chat_json("a card", system="s", temperature=0.8)
     assert out == {"scene": "a fox", "tags": ["fox"]}
     body = server.calls[0][2]["json"]
-    assert body["json_mode"] is True and body["system"] == "s" and "keep_alive" not in body            # the studio decides how long its model stays loaded
+    assert body["json_mode"] is True and body["system"] == "s" and body["keep_alive"] == studio_mod.KEEP     # the model is let go soon: it holds ~11 GB of commit memory ComfyUI needs
+    Studio("http://studio.invalid").chat("x", keep_alive="0")
+    assert server.calls[1][2]["json"]["keep_alive"] == "0"                                               # a caller's own choice wins
+    Studio("http://studio.invalid").release()
+    assert server.calls[2][2]["json"]["keep_alive"] == "0" and server.calls[2][1] == "/v1/ai/text"       # release: one short question that frees the model
+    Studio("http://studio.invalid.fail").release()                                                       # never an error
 
 
 def test_a_token_is_sent_when_there_is_one(monkeypatch):
@@ -132,3 +137,46 @@ def test_too_few_photos_never_reach_the_studio(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="at least 6"):
         lora_train.train(type("J", (), {"cancel": False})(), Studio("http://studio.invalid"), {"id": "a"}, [tmp_path / "x.png"], 400)
     assert server.calls == []
+
+
+def test_a_drawing_waits_for_the_picture_model_to_come_back_and_draws_again(monkeypatch):
+    s = Studio("http://studio.invalid")
+    monkeypatch.setattr(studio_mod.time, "sleep", lambda x: None)
+    img = Image.new("RGB", (4, 4))
+    outcomes = [StudioError("[WinError 10061] No connection could be made because the target machine actively refused it"), img]
+    asked = []
+
+    def once(params, cancelled):
+        asked.append(1)
+        o = outcomes.pop(0)
+        if isinstance(o, Exception):
+            raise o
+        return o
+
+    states = iter(["the studio is up but ComfyUI is not answering", "the studio is up but ComfyUI is not answering", None])
+    monkeypatch.setattr(s, "_draw_once", once)
+    monkeypatch.setattr(s, "reachable", lambda: next(states))
+    assert s.draw({}) is img and len(asked) == 2                                                          # went away, came back (third look), drawn again
+
+
+def test_a_drawing_that_fails_for_another_reason_or_for_good_is_not_repeated(monkeypatch):
+    s = Studio("http://studio.invalid")
+    monkeypatch.setattr(studio_mod.time, "sleep", lambda x: None)
+    monkeypatch.setattr(s, "_draw_once", lambda p, c: (_ for _ in ()).throw(StudioError("out of memory in the sampler")))
+    with pytest.raises(StudioError, match="out of memory"):
+        s.draw({})
+    n = []
+    monkeypatch.setattr(s, "_draw_once", lambda p, c: (n.append(1), (_ for _ in ()).throw(StudioError("[WinError 10061] refused")))[1])
+    monkeypatch.setattr(s, "reachable", lambda: None)                                                    # it is back every time, but it keeps going away: three tries, then the error
+    with pytest.raises(StudioError, match="10061"):
+        s.draw({})
+    assert len(n) == 3
+    m = []
+    monkeypatch.setattr(s, "_draw_once", lambda p, c: (m.append(1), (_ for _ in ()).throw(StudioError("[WinError 10061] refused")))[1])
+    monkeypatch.setattr(s, "reachable", lambda: "still down")
+    with pytest.raises(StudioError):
+        s.draw({}, patience=0)                                                                           # it does not come back in time: the error, no second try
+    assert len(m) == 1
+    monkeypatch.setattr(s, "_draw_once", lambda p, c: (_ for _ in ()).throw(Cancelled("cancelled")))
+    with pytest.raises(Cancelled):
+        s.draw({})

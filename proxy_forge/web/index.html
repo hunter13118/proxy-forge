@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14120f">
 <title>Proxy Forge</title>
 <link rel="stylesheet" href="/app/style.css?v={{v}}">
 </head>
@@ -12,52 +13,59 @@
 
 <div class="shell">
   <nav class="rail" aria-label="Steps">
-    <div class="brand" title="Proxy Forge"><span>P</span><b>Forge</b></div>
-    <button class="step on" data-view="deck"><i>I</i><span>Deck</span></button>
-    <button class="step" data-view="source"><i>II</i><span>Source</span></button>
-    <button class="step" data-view="gallery"><i>III</i><span>Gallery</span></button>
-    <button class="step" data-view="press"><i>IV</i><span>Press</span></button>
+    <div class="brand" title="Proxy Forge"><span>P</span><b>Forge</b><em id="cur-deck"></em></div>
+    <button class="step on" data-view="deck"><i>1</i><span>Deck</span></button>
+    <button class="step" data-view="source"><i>2</i><span>Art</span></button>
+    <button class="step" data-view="gallery"><i>3</i><span>Gallery</span></button>
+    <button class="step" data-view="press"><i>4</i><span>Print</span></button>
     <div class="rail-foot">
       <div class="status" id="status"></div>
-      <button id="theme" class="ghost icon" title="Switch between the night and daylight gallery" aria-label="Switch theme">◐</button>
+      <button id="theme" class="ghost icon" title="Switch between the night and daylight look" aria-label="Switch theme">◐</button>
       <div id="who" hidden></div>
     </div>
   </nav>
 
   <main>
-    <!-- I. Deck -->
+    <!-- 1. Deck -->
     <section class="view" id="v-deck">
-      <header class="vhead"><h1>The Threshold</h1><p>Paste a deck list or an Archidekt link, or drop a .txt, .dek or .csv file onto the page. Every card becomes a card to hang.</p></header>
+      <header class="vhead"><h1>Your deck</h1><p>Paste a deck list or an Archidekt link, or drop a .txt, .dek or .csv file on the page.</p></header>
+      <div class="deckbar">
+        <label for="deck-pick">Open a deck</label>
+        <div class="row"><select id="deck-pick" aria-label="Open a deck"></select><button id="deck-delete" class="ghost danger" title="Delete this deck">Delete</button></div>
+        <div id="deck-notes" class="notes"></div>
+      </div>
       <div class="threshold">
         <div class="well" id="well">
           <input id="deck-name" placeholder="Deck name" value="My deck" aria-label="Deck name">
-          <textarea id="deck-text" rows="14" placeholder="1 Sol Ring&#10;4 Lightning Bolt&#10;1 Command Tower (CMM) 420&#10;&#10;Sideboard&#10;2 Negate" aria-label="Deck list"></textarea>
+          <textarea id="deck-text" rows="14" placeholder="1 Sol Ring&#10;4 Lightning Bolt&#10;1 Command Tower (CMM) 420&#10;1 Counterspell | art: a blue ripple spreading over a night sea&#10;&#10;Sideboard&#10;2 Negate" title="End a line with | art: your own picture prompt to use it, word for word, instead of the one written for that card (the style LoRA still applies). | stamp: A (or core, B, C...) inks a small rubber stamp in the card's bottom-left corner" aria-label="Deck list"></textarea>
           <div class="well-foot">
             <label class="check"><input id="deck-sb" type="checkbox"> include the sideboard</label>
-            <button id="deck-import" class="primary">Import deck</button>
+            <div class="well-btns">
+              <button id="deck-import-new" class="ghost" hidden title="Make a second deck from this list, with no art picked yet">Import as new deck</button>
+              <button id="deck-import" class="primary">Import deck</button>
+            </div>
           </div>
+          <p id="deck-update-note" class="desc" hidden>This deck is open: <b>Update this deck</b> reads the list into it. Cards still in the list keep their art, picks, prompt and settings; only new cards start empty. Cards you remove are kept on a shelf, so adding one back brings its art back.</p>
         </div>
         <aside class="ledger">
-          <h3>Ledger</h3>
+          <h3>Count</h3>
           <div id="ledger" class="ledger-lines"><span>Nothing yet.</span></div>
-          <h3>Your decks</h3>
-          <div class="row"><select id="deck-pick" aria-label="Open a deck"></select><button id="deck-delete" class="ghost danger" title="Delete this deck">Delete</button></div>
-          <div id="deck-notes" class="notes"></div>
+          <h3>Art you picked</h3>
+          <p class="desc">Art you pick by hand is written into the list as <code>(SET) number</code>, so importing it again keeps your choice. This saves the picks already made.</p>
+          <button id="deck-sync" class="ghost">Write my picks into the list</button>
         </aside>
       </div>
     </section>
 
-    <!-- II. Source -->
+    <!-- 2. Art -->
     <section class="view" id="v-source" hidden>
-      <header class="vhead"><h1>Three doors</h1><p>Where does each card's picture come from? Choose for the whole deck; change any single card later in the Loupe. Printing two-sided? <a href="#backs-box" id="to-backs">Choose the card backs</a> at the bottom of this page.</p></header>
-      <div class="pinbar">
-        <label class="check"><input id="o-pins" type="checkbox" checked> <b>Honor the set stated in the deck list</b></label>
-        <p class="desc">A line like <code>1 Sol Ring (CMM) 410</code> names its exact printing, so it is used as written, for Archive and Vault alike. The source you choose below is the <b>secondary</b> source: it only decides the cards whose line does not state a set. (AI art ignores this: Forge draws everything.)</p>
-      </div>
+      <header class="vhead"><h1>Art</h1><p>Where does each card's picture come from? Choose for the whole deck. You can change any single card later in the Gallery.</p></header>
+
+      <h2 class="group">1 · Pick a source</h2>
       <div class="doors" role="tablist">
-        <button class="door" data-door="forge" role="tab"><div class="arch"><span class="glyph">✦</span></div><h3>Forge</h3><p>Draw new art with AI, in your style and with your people.</p></button>
-        <button class="door" data-door="archive" role="tab"><div class="arch"><span class="glyph">❖</span></div><h3>Archive</h3><p>Official art from exactly the set you choose.</p></button>
-        <button class="door" data-door="vault" role="tab"><div class="arch"><span class="glyph">◆</span></div><h3>Vault</h3><p>The most (or least) expensive printing of every card.</p></button>
+        <button class="door" data-door="forge" role="tab"><span class="arch"><span class="glyph">✦</span></span><span class="dt"><h3>Forge</h3><p>Draw new art with AI</p></span></button>
+        <button class="door" data-door="archive" role="tab"><span class="arch"><span class="glyph">❖</span></span><span class="dt"><h3>Archive</h3><p>Official art, by set</p></span></button>
+        <button class="door" data-door="vault" role="tab"><span class="arch"><span class="glyph">◆</span></span><span class="dt"><h3>Vault</h3><p>Priciest (or cheapest)</p></span></button>
       </div>
 
       <div class="panel" id="door-forge" hidden>
@@ -74,12 +82,22 @@
               <div class="grow"><label>LoRA <small>optional</small></label><select id="lora"></select></div>
               <div class="narrow"><label>Strength</label><input id="lora-strength" type="number" min="0" max="1.5" step="0.1" value="0.8"></div>
             </div>
+            <details class="shots-box" id="shots-box">
+              <summary><b>Camera and picture tags</b> <small class="mute">zoom, angle, light</small></summary>
+              <p class="desc">Switch on what you want in every picture of this style; they go into the prompt as tags when a card is drawn. Where a group says "pick one", a choice replaces the other. <b>Wide shot and the zoom-outs after it also rewrite the prompt</b> for that distance (for a whole figure with room to crop, pick <b>Very wide shot</b>): what it shows is kept, close-up detail is dropped, and your earlier prompt returns when you switch the zoom off.</p>
+              <div id="shots-style"></div>
+            </details>
+            <label>Picture size</label>
+            <select id="canvas" aria-label="Picture size">
+              <option value="roomy">Large: room to crop tightly, a little slower (default)</option>
+              <option value="standard">Standard: as before</option>
+            </select>
             <div class="cartoon">
               <label class="check"><input id="cartoon-on" type="checkbox" checked> Keep the cartoon look on people drawn with a LoRA</label>
               <div id="cartoon-opts">
                 <label>Cartoon strength <b id="cartoon-val"></b></label>
                 <input id="cartoon-strength" type="range" min="0.1" max="0.8" step="0.05" value="0.4">
-                <div class="desc">A LoRA trained on photos drags the picture toward a photograph. With this on, those pictures get cartoon style words and then a second pass through the plain cartoon model. Higher keeps more of the cartoon look but loosens the likeness; lower keeps the likeness but looks more like a photo. Costs a few extra seconds per card.</div>
+                <div class="desc">A LoRA trained on photos drags the picture toward a photograph. With this on, those pictures get cartoon style words and then a second pass through the plain cartoon model. Higher keeps more cartoon but loosens the likeness; lower keeps the likeness but looks more like a photo. Costs a few extra seconds per card.</div>
                 <label>Cartoon words</label>
                 <input id="cartoon-tags" placeholder="cartoon, anime style, cel shading, ...">
               </div>
@@ -90,9 +108,9 @@
             <p class="desc">Photos become a written description; the photos never leave this PC.</p>
             <div id="subjects"></div>
             <button id="subject-new" class="ghost">+ Add a person</button>
-            <h2 style="margin-top:22px">Make it</h2>
+            <h2 class="sub">Make it</h2>
             <div class="row wrap">
-              <button id="gen" class="primary" disabled>Generate art</button>
+              <button id="gen" class="primary" disabled title="Draws every AI card that has no picture yet or whose settings changed (LoRA, checkpoint, strength, cartoon pass, prompt, seed); pictures that are still current are kept">Generate art</button>
               <button id="regen" class="ghost" disabled title="Write every prompt again from the current style, then draw again">Rewrite prompts &amp; redraw all</button>
             </div>
           </div>
@@ -102,17 +120,20 @@
       <div class="panel" id="door-archive" hidden>
         <div class="atlas-head">
           <div class="grow">
-            <h2>The Atlas</h2>
+            <h2>Official art by set</h2>
             <p class="desc" id="atlas-note">Every set, with how many of your cards it holds. Tap sets to build a chain: the first set that has a card wins.</p>
           </div>
           <div class="atlas-tools">
-            <input id="atlas-q" type="search" placeholder="Find a set (name or code)" aria-label="Find a set">
+            <div class="row"><input id="atlas-q" type="search" placeholder="Find a set (name or code)" aria-label="Find a set"><button id="atlas-toggle" class="ghost" aria-expanded="true" aria-controls="atlas-body">Hide the sets</button></div>
             <div class="chips" id="atlas-types"></div>
           </div>
         </div>
-        <div id="ribbon" class="ribbon" aria-label="Release years: tap a year to filter"></div>
-        <div id="atlas" class="atlas"></div>
-        <div class="row center"><button id="atlas-more" class="ghost" hidden>Show more sets</button></div>
+        <div id="atlas-sum" class="atlas-sum" hidden></div>
+        <div id="atlas-body">
+          <div id="ribbon" class="ribbon" aria-label="Release years: tap a year to filter"></div>
+          <div id="atlas" class="atlas"></div>
+          <div class="row center"><button id="atlas-more" class="ghost" hidden>Show more sets</button></div>
+        </div>
         <div class="chain" id="chain" aria-label="Chosen sets, in order"></div>
         <div class="opts">
           <label>Treatment<select id="o-treatment"><option value="regular">regular first</option><option value="showcase">showcase first</option><option value="borderless">borderless first</option><option value="extended">extended art first</option><option value="any">any</option></select></label>
@@ -125,7 +146,7 @@
       </div>
 
       <div class="panel" id="door-vault" hidden>
-        <h2>The Vault</h2>
+        <h2>The priciest (or cheapest) art</h2>
         <p class="desc">For every card, the art variant (one painting in one treatment, not just a foil copy) with the highest market price. Prices are Scryfall's daily snapshot of TCGplayer and Cardmarket; every pick shows its price and date.</p>
         <div class="opts">
           <label>Pick<select id="v-kind"><option value="vault">the priciest</option><option value="budget">the cheapest (what it costs to buy)</option></select></label>
@@ -134,67 +155,166 @@
           <label class="check"><input id="v-serialized" type="checkbox"> count serialized (numbered) cards</label>
           <label class="check"><input id="v-scope" type="checkbox"> only within the sets chosen in the Archive</label>
         </div>
+        <h3>Rank the art <small class="mute">optional: the first step counts most, the next ones break ties</small></h3>
+        <p class="desc">For example: <i>In SLD first</i>, then <i>Priciest</i> gives every card a Secret Lair art when it has one, and its most expensive art otherwise.</p>
+        <div id="v-rank" class="rank" aria-label="Ranking steps, in order"></div>
+        <div class="row wrap rank-add">
+          <select id="v-add" aria-label="Kind of step">
+            <option value="set">A set comes first…</option><option value="price-high">Priciest</option><option value="price-low">Cheapest</option>
+            <option value="newest">Newest printing</option><option value="oldest">Oldest printing</option><option value="treatment">A look comes first…</option>
+          </select>
+          <input id="v-add-sets" list="v-sets" placeholder="set code(s), e.g. sld" aria-label="Set codes">
+          <datalist id="v-sets"></datalist>
+          <select id="v-add-val" aria-label="Look" hidden></select>
+          <button id="v-add-btn" class="ghost">Add step</button>
+        </div>
         <div class="row"><button id="vault-go" class="primary" disabled>Appraise the deck</button></div>
       </div>
 
-      <div class="panel" id="frame-box">
-        <h2>Card frame</h2>
-        <p class="desc">Used for AI art, and for official art printed "in my frame".</p>
-        <div id="templates" class="tiles"></div>
+      <div class="pinbar">
+        <label class="check"><input id="o-pins" type="checkbox" checked> <b>Use the printing named in my deck list</b></label>
+        <p class="desc">A line like <code>1 Sol Ring (CMM) 410</code> names its exact printing; it is used as written, for Archive and Vault alike. The source above only decides cards whose line names no set. (AI art ignores this: Forge draws everything.)</p>
       </div>
-      <div class="panel" id="backs-box">
-        <h2>Card backs <small class="mute">optional, for two-sided printing</small></h2>
-        <p class="desc">Every card gets the same back, except a double-faced card, whose other side can be its back. Official, funny, your own picture, or drawn by the AI.</p>
-        <div id="back-tiles" class="tiles back-tiles"></div>
-        <input id="back-file" type="file" accept="image/*" hidden>
-        <div id="back-ai" class="back-ai" hidden>
-          <label>What should the AI draw on the back? <small>leave empty for an ornate generic back</small></label>
-          <textarea id="back-prompt" rows="2" placeholder="e.g. a coiled dragon around a moon, deep blue and gold"></textarea>
-          <div class="row"><div class="grow"><label>Seed</label><input id="back-seed" type="number" value="1"></div><button id="back-draw" class="primary">Draw the back</button></div>
+
+      <h2 class="group">2 · How the cards look <small>optional</small></h2>
+      <details class="panel fold" id="frame-box">
+        <summary><span class="rt">Card frame</span><span class="rs">for AI art and for official art printed "in my frame"</span></summary>
+        <div class="fold-body"><div id="templates" class="tiles"></div></div>
+      </details>
+      <details class="panel fold" id="token-frame">
+        <summary><span class="rt">Token frame</span><span class="rs">the border on tokens and emblems that are drawn here</span></summary>
+        <div class="fold-body">
+          <p class="desc">Tokens wear Magic's own token frame: the picture fills a thin frame in the token's colour, with a name plate on top. Choose the border, as real token printings have it, or leave tokens in the deck's template. Cards printed from a real token's scan keep their own border.</p>
+          <div id="tf-deck" class="tf-tiles"></div>
         </div>
-        <label class="check"><input id="back-dfc" type="checkbox" checked> Print a double-faced card's other side on its back (instead of a second card)</label>
-      </div>
+      </details>
+      <details class="panel fold" id="desc-box">
+        <summary><span class="rt">Description box</span><span class="rs">the rules-text box on tokens and AI-art cards</span></summary>
+        <div class="fold-body">
+          <p class="desc">It can be as tall as its text needs (no text: no box; one line: a thin box), a height you choose, or the template's own box. Change a single card in its Loupe.</p>
+          <div id="db-deck"></div>
+        </div>
+      </details>
+
+      <h2 class="group">3 · Two-sided printing <small>optional</small></h2>
+      <details class="panel fold" id="backs-box">
+        <summary><span class="rt">Card backs</span><span class="rs">one back for every card: official, funny, your own, or AI</span></summary>
+        <div class="fold-body">
+          <p class="desc">Every card gets the same back, except a double-faced card, whose other side can be its back.</p>
+          <div id="back-tiles" class="tiles back-tiles"></div>
+          <input id="back-file" type="file" accept="image/*" hidden>
+          <div id="back-ai" class="back-ai" hidden>
+            <label>What should the AI draw on the back? <small>leave empty for an ornate generic back</small></label>
+            <textarea id="back-prompt" rows="2" placeholder="e.g. a coiled dragon around a moon, deep blue and gold"></textarea>
+            <div class="row"><div class="grow"><label>Seed</label><input id="back-seed" type="number" value="1"></div><button id="back-draw" class="primary">Draw the back</button></div>
+          </div>
+          <label class="check"><input id="back-dfc" type="checkbox" checked> Print a double-faced card's other side on its back (instead of a second card)</label>
+          <label class="check"><input id="back-split" type="checkbox"> I hate double-sided cards: every face is a card of its own, and a back face is treated like a token</label>
+          <p class="desc">With this on, no face is printed on the back of another. A back face (the flip side of a transforming or modal card) can then be a sleeve's front or back with any sideboard card, token or other back face, in <b>Two-sided sleeves</b>, like a token can.</p>
+        </div>
+      </details>
+      <details class="panel fold" id="sb-box">
+        <summary><span class="rt">Two-sided sleeves</span><span class="rs">put two cards back to back in one sleeve</span></summary>
+        <div class="fold-body">
+          <p class="desc">A sideboard card, a token or (with “I hate double-sided cards”) a back face can be printed double-sided: switch it on, then choose which other one goes on its back. The pair prints as one two-sided card, so both share a sleeve. This needs two-sided printing on the Print page; with it off, every card prints on its own.</p>
+          <div id="sb-sleeves" class="sleeves"></div>
+        </div>
+      </details>
+
+      <h2 class="group">Tools</h2>
+      <details class="panel fold" id="force-box">
+        <summary><span class="rt">Replace cards by rule</span><span class="rs">rework some cards onto new art: by price, or everything except the sets you keep</span></summary>
+        <div class="fold-body">
+          <p class="desc">Nothing changes until you have seen the list and confirmed it. A card is only changed when the new art is really better by your rules.</p>
+
+          <h3 class="step-h"><span>1</span> Which cards</h3>
+          <div class="targets">
+            <label class="check"><input id="f-below-on" type="checkbox"> art worth less than <input id="f-below" type="number" min="0" step="0.5" value="5" class="inline-num"></label>
+            <label class="check"><input id="f-outside-on" type="checkbox"> every card except sets <input id="f-outside" list="v-sets" placeholder="e.g. sld" class="inline-num wide" title="cards already from these sets (and their children) are left as they are"></label>
+            <label class="check"><input id="f-all" type="checkbox"> every card</label>
+            <div class="targets-extra">
+              <label class="check"><input id="f-locked" type="checkbox"> include cards I hung by hand</label>
+              <label class="check"><input id="f-ai" type="checkbox"> include cards with AI art</label>
+            </div>
+          </div>
+
+          <h3 class="step-h"><span>2</span> What art they get <small class="mute">each rule is separate and optional; they apply top to bottom, then price</small></h3>
+          <div class="rule">
+            <label class="check rule-head"><input id="f-avoid-on" type="checkbox"> <b>Avoid</b> <small class="mute">formats I don't want, if there is any other choice</small></label>
+            <div class="rule-body" id="f-avoid-body" hidden>
+              <div id="f-avoid" class="avoid-chips" aria-label="Formats to avoid"></div>
+            </div>
+          </div>
+          <div class="rule">
+            <label class="check rule-head"><input id="f-looks-on" type="checkbox"> <b>Favor</b> <small class="mute">formats in my order, and optionally sets within each</small></label>
+            <div class="rule-body" id="f-looks-body" hidden>
+              <div id="f-looks" class="rank" aria-label="Formats, best first"></div>
+              <div class="row"><select id="f-looks-add" aria-label="Format to add"></select><button id="f-looks-btn" class="ghost">Add format</button></div>
+            </div>
+          </div>
+          <p class="rule-tail"><b>Then:</b> the priciest printing (or the steps you set under the Vault source).</p>
+
+          <div class="row"><button id="f-preview" class="ghost" disabled>Show what would change</button></div>
+          <div id="force-out"></div>
+        </div>
+      </details>
     </section>
 
-    <!-- III. Gallery -->
+    <!-- 3. Gallery -->
     <section class="view" id="v-gallery" hidden>
       <header class="vhead split">
-        <div><h1 id="g-title">The Gallery</h1><p id="g-sub"></p></div>
-        <div class="chips" id="g-filter" role="tablist"></div>
+        <div><h1 id="g-title">Gallery</h1><p id="g-sub"></p></div>
+        <div class="chips scroll" id="g-filter" role="tablist"></div>
       </header>
       <div id="appraisal" class="appraisal" hidden></div>
       <div id="empty" class="empty">Import a deck first, then choose where its pictures come from.</div>
       <div id="grid" class="wall"></div>
     </section>
 
-    <!-- IV. Press -->
+    <!-- 4. Print -->
     <section class="view" id="v-press" hidden>
-      <header class="vhead"><h1>The Press</h1><p>Sheets for your home printer, or a ZIP of pictures for a print shop.</p></header>
+      <header class="vhead"><h1>Print</h1><p>Sheets for your home printer, or a ZIP of pictures for a print shop.</p></header>
       <div class="press">
         <div class="sheet-wrap"><div class="sheet" id="sheet"></div><div class="sheet-cap" id="sheet-cap"></div><div class="row center"><button id="sheet-side" class="ghost" hidden>Show the back page</button></div></div>
         <div class="press-opts">
-          <label>Paper<select id="p-paper"><option value="letter">US Letter</option><option value="a4">A4</option></select></label>
-          <label class="check"><input id="p-copies" type="checkbox" checked> print every copy in the list</label>
-          <label class="check"><input id="skip-basics" type="checkbox"> leave basic lands out of the PDF</label>
-          <div class="row"><div class="grow"><label>Gap between cards (mm)</label><input id="p-gap" type="number" step="0.5" min="0" max="20" value="0"></div><div class="grow"><label>Bleed on the backs (mm)</label><input id="p-bleed" type="number" step="0.5" min="0" max="10" value="5"></div></div>
           <div class="press-count" id="press-count"></div>
-          <div class="duplex">
-            <h3>Two-sided printing</h3>
-            <label>Preset<select id="d-preset"><option value="">Choose your printer…</option><option value="auto-long">Epson ET-2980 and other auto-duplex printers (the printer pulls the sheet back in)</option><option value="manual-long">Rear-feed or no-duplex printer (print all fronts, then re-feed for all backs)</option></select></label>
-            <label>Printing<select id="d-mode"><option value="none">Fronts only</option><option value="auto">Auto-duplex: front, back, front, back… (the printer flips each sheet)</option><option value="manual">All fronts first, then all backs (you re-feed the stack)</option></select></label>
-            <div id="d-more" hidden>
-              <label>Flip the sheet on its<select id="d-flip"><option value="long">long edge (like turning a book page)</option><option value="short">short edge (like flipping a notepad)</option></select></label>
-              <label class="check" id="d-rev-wrap"><input id="d-rev" type="checkbox"> backs come out in the opposite order (reverse the back pages)</label>
-              <label class="check" id="d-split-wrap"><input id="d-split" type="checkbox"> save fronts and backs as two separate PDFs</label>
-              <div class="row"><div class="grow"><label>Shift backs right (mm)</label><input id="d-dx" type="number" step="0.1" min="-5" max="5" value="0"></div><div class="grow"><label>Shift backs down (mm)</label><input id="d-dy" type="number" step="0.1" min="-5" max="5" value="0"></div></div>
-              <div class="row wrap"><button id="d-help" class="ghost">How to load my printer</button><button id="d-test" class="ghost">Alignment test sheet</button></div>
-              <p class="desc" id="d-note"></p>
-            </div>
-          </div>
           <button id="p-pdf" class="primary big">Print sheets (PDF)</button>
-          <button id="p-zip" class="ghost">PNG pictures (ZIP)</button>
-          <button id="p-shop" class="ghost" title="822 x 1122 px pictures with 1/8 inch bleed, for print shops and MPC">Print-shop ZIP with bleed</button>
-          <p class="desc">Print at <b>100% / Actual size</b>. Cards are 63 x 88 mm. Every card carries a small "PROXY" line: they are for playtesting only.</p>
+          <div class="dl">
+            <button id="p-zip" class="ghost">PNG pictures (ZIP)</button>
+            <button id="p-shop" class="ghost" title="822 x 1122 px pictures with 1/8 inch bleed, for print shops and MPC">Print-shop ZIP</button>
+          </div>
+          <p class="desc">Print at <b>100% / Actual size</b>. Cards are 63 × 88 mm. Every card carries a small "PROXY" line: they are for playtesting only.</p>
+
+          <div class="press-group">
+            <label>Paper<select id="p-paper"><option value="letter">US Letter</option><option value="a4">A4</option></select></label>
+            <label>Cutter<select id="p-die"><option value="">None: cut by hand, cards packed to fit the sheet</option><option value="letter8">Die press: 8 cards on one US Letter sheet</option></select></label>
+            <div class="row wrap" id="die-box" hidden><button id="p-die-test" class="ghost" title="Two pages (front and back) with rings and millimetre rulers: print it two-sided like a deck, cut it, and read how far the cut and the back are off">Die test sheet (front + back)</button></div>
+            <label class="check"><input id="p-copies" type="checkbox" checked> print every copy in the list</label>
+            <label class="check"><input id="skip-basics" type="checkbox"> leave basic lands out of the PDF</label>
+          </div>
+          <details class="panel fold slim">
+            <summary><span class="rt">Layout</span><span class="rs">gap, bleed, cut lines</span></summary>
+            <div class="fold-body">
+              <div class="row"><div class="grow"><label>Gap between cards (mm)</label><input id="p-gap" type="number" step="0.5" min="0" max="20" value="0"></div><div class="grow"><label>Bleed (mm)</label><input id="p-bleed" type="number" step="0.5" min="0" max="10" value="5"></div></div>
+              <label class="check"><input id="p-bleed-on" type="checkbox" checked> bleed: run each picture past its cut where it meets white space (fronts and backs)</label>
+              <label class="check"><input id="p-marks" type="checkbox" checked> <span id="p-marks-t">cut lines</span></label>
+            </div>
+          </details>
+          <details class="panel fold slim duplex" id="duplex-box">
+            <summary><span class="rt">Two-sided printing</span><span class="rs">fronts and backs on one sheet</span></summary>
+            <div class="fold-body">
+              <label>Preset<select id="d-preset"><option value="">Choose your printer…</option><option value="auto-long">Epson ET-2980 and other auto-duplex printers (the printer pulls the sheet back in)</option><option value="manual-long">Rear-feed or no-duplex printer (print all fronts, then re-feed for all backs)</option></select></label>
+              <label>Printing<select id="d-mode"><option value="none">Fronts only</option><option value="auto">Auto-duplex: front, back, front, back… (the printer flips each sheet)</option><option value="manual">All fronts first, then all backs (you re-feed the stack)</option></select></label>
+              <div id="d-more" hidden>
+                <label>Flip the sheet on its<select id="d-flip"><option value="long">long edge (like turning a book page)</option><option value="short">short edge (like flipping a notepad)</option></select></label>
+                <label class="check" id="d-rev-wrap"><input id="d-rev" type="checkbox"> backs come out in the opposite order (reverse the back pages)</label>
+                <label class="check" id="d-split-wrap"><input id="d-split" type="checkbox"> save fronts and backs as two separate PDFs</label>
+                <div class="row"><div class="grow"><label>Shift backs right (mm)</label><input id="d-dx" type="number" step="0.1" min="-5" max="5" value="0"></div><div class="grow"><label>Shift backs down (mm)</label><input id="d-dy" type="number" step="0.1" min="-5" max="5" value="0"></div></div>
+                <div class="row wrap"><button id="d-help" class="ghost">How to load my printer</button><button id="d-test" class="ghost">Alignment test sheet</button></div>
+                <p class="desc" id="d-note"></p>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -206,10 +326,18 @@
 <dialog id="loupe">
   <button id="l-close" class="ghost icon close" aria-label="Close">×</button>
   <div class="loupe-body">
-    <div class="stage"><div class="lens-host" id="l-host"><img id="l-img" alt=""><div id="lens" hidden></div></div><p class="hint">Hover the card to magnify. <kbd>[</kbd> <kbd>]</kbd> step through art · <kbd>P</kbd> hang · <kbd>Esc</kbd> close</p></div>
+    <div class="stage"><div class="lens-host" id="l-host"><img id="l-img" alt=""><div id="l-live" class="live" hidden></div><div id="lens" hidden></div></div><p class="hint">Hover the card to magnify. <kbd>[</kbd> <kbd>]</kbd> step through art · <kbd>P</kbd> hang · <kbd>Esc</kbd> close</p></div>
     <div class="side">
       <h2 id="l-name"></h2>
       <div id="l-prov" class="prov"></div>
+      <details id="l-token" class="shots-box" hidden>
+        <summary><b>Token details</b> <small class="mute" id="t-note"></small></summary>
+        <div class="row"><div class="narrow"><label for="t-power">Power</label><input id="t-power" maxlength="4"></div><div class="narrow"><label for="t-tough">Toughness</label><input id="t-tough" maxlength="4"></div><div class="grow"><label>Colour</label><div id="t-colors" class="row wrap"></div></div></div>
+        <label for="t-type">Type line</label><input id="t-type" maxlength="80">
+        <label for="t-text">Rules text</label><textarea id="t-text" rows="3" maxlength="500"></textarea>
+        <p class="mute">In the deck list this token is: <code id="t-line"></code></p>
+        <div class="row wrap"><button id="t-save" class="primary">Apply to this token</button><button id="t-reset" class="ghost">Put back as it was</button></div>
+      </details>
       <div class="tabs"><button class="tab on" data-tab="official">Official art</button><button class="tab" data-tab="ai">AI art</button></div>
       <div id="l-official">
         <div class="row"><input id="l-filter" type="search" placeholder="Filter by set or treatment"></div>
@@ -220,6 +348,10 @@
         <label>Art prompt</label>
         <textarea id="m-prompt" rows="8"></textarea>
         <div class="row"><div class="grow"><label>Seed</label><input id="m-seed" type="number"></div></div>
+        <p id="m-drawn" class="mute" aria-live="polite"></p>
+        <div id="m-crop-wrap" hidden><label>Framing <small class="mute">drag the card on the left</small></label><div id="m-crop"></div></div>
+        <details id="m-shots-wrap" class="shots-box"><summary><b>Camera and picture tags</b> <small class="mute" id="m-shots-note"></small></summary><div id="m-shots"></div></details>
+        <div id="m-box-wrap"><label>Description box</label><div id="m-box"></div></div>
         <div id="m-subjects"></div>
         <p id="m-error" class="err"></p>
         <div class="row wrap">

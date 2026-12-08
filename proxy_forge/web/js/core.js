@@ -34,11 +34,28 @@ export function setSrc(img, url) {
   return img;
 }
 export const pic = (url, attrs) => setSrc(h("img", attrs), url);
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const downloadLink = (href, name) => { const a = h("a", { href, download: name }); document.body.append(a); a.click(); a.remove(); };
 export async function saveAs(url, name) {
   const r = await authFetch(url);
   if (!r.ok) return fail(new Error((await r.text()).slice(0, 200) || r.statusText));
-  const a = h("a", { href: URL.createObjectURL(await r.blob()), download: name });
-  document.body.append(a); a.click(); a.remove();
+  const blob = await r.blob();
+  const href = URL.createObjectURL(blob);
+  if (!isIOS()) return downloadLink(href, name);
+  // iPhone / iPad: the tap that asked for the file is long over by now (the sheet took seconds to build), and Safari then refuses a scripted download with "WebKitBlobResource error 1".
+  // So hand over a button instead: a fresh tap on it opens the share sheet (Save to Files, Print, AirDrop ...), or the PDF viewer where sharing files is not offered.
+  const file = new File([blob], name, { type: blob.type || "application/octet-stream" });
+  const t = h("div", { class: "toast act", role: "status" }, h("span", null, name + " is ready "),
+    h("button", { class: "ghost", onclick: async () => {
+      try {
+        if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: name });
+        else window.open(href, "_blank");
+        t.remove();
+      } catch (e) { if (e && e.name !== "AbortError") { window.open(href, "_blank"); } }
+    } }, "Share / save"),
+    h("button", { class: "ghost", onclick: () => t.remove() }, "Close"));
+  $("toasts").append(t);
+  setTimeout(() => t.remove(), 180000);
 }
 export async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {} };

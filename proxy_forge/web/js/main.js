@@ -7,6 +7,8 @@ import { wireGallery, renderGallery } from "./gallery.js";
 import { wireLoupe } from "./loupe.js";
 import { wirePress, renderPress } from "./press.js";
 import { wireBacks } from "./backs.js";
+import { wireSideboard } from "./sideboard.js";
+import { wireDescBox } from "./descbox.js";
 
 function go(view) {
   for (const v of document.querySelectorAll(".view")) v.hidden = v.id !== "v-" + view;
@@ -67,13 +69,24 @@ function wire() {
   on("goto", go);
   on("template", renderTemplates);
   on("deck", deckNotes);
+  on("deck", (d) => { $("cur-deck").textContent = d && d.name ? d.name : ""; });                  // the open deck, in the phone's top bar
+  for (const f of document.querySelectorAll("details.fold[id]")) {                                   // folded panels remember if they were open ("Replace cards by rule" keeps its own state)
+    if (f.id === "force-box") continue;
+    f.open = recall("fold-" + f.id) === "1";
+    f.addEventListener("toggle", () => remember("fold-" + f.id, f.open ? "1" : "0"));
+  }
+  let asking = 0;
+  on("profile", () => {                                                  // a style, LoRA, checkpoint, strength or cartoon change: which pictures are out of date now?
+    clearTimeout(asking);
+    asking = setTimeout(async () => { if (S.deck) { try { S.deck = await api(`/api/decks/${S.deck.id}`); emit("deck", S.deck); } catch (_) {} } }, 700);
+  });
   $("cancel").onclick = () => S.job && api(`/api/jobs/${S.job.id}/cancel`, { method: "POST" });
   $("theme").onclick = () => {
     const light = (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")) === "light";
     document.documentElement.dataset.theme = light ? "dark" : "light"; remember("theme", light ? "dark" : "light");
   };
   const t = recall("theme"); if (t) document.documentElement.dataset.theme = t;
-  wireForge(); wireDeck(); wireDoors(generate); wireGallery(); wireLoupe(); wirePress(); wireBacks();
+  wireForge(); wireDeck(); wireDoors(generate); wireGallery(); wireLoupe(); wirePress(); wireBacks(); wireSideboard(); wireDescBox();
 }
 
 (async function start() {

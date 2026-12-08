@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config
+from . import config, sideboard
 
 LOCK = threading.RLock()
 PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
@@ -67,7 +67,7 @@ def update_profile(pid: str, fields: dict) -> dict:
         p = get_profile(pid)
         if p is None:
             raise KeyError(pid)
-        for k in ("name", "direction", "lora", "lora_strength", "cartoon_pass", "cartoon_strength", "cartoon_tags"):
+        for k in ("name", "direction", "lora", "lora_strength", "cartoon_pass", "cartoon_strength", "cartoon_tags", "shots", "canvas"):
             if k in fields:
                 p[k] = fields[k]
         return save_profile(p)
@@ -99,7 +99,7 @@ def update_subject(pid: str, sid: str, fields: dict) -> dict:
         s = get_subject(p, sid) if p else None
         if s is None:
             raise KeyError(sid)
-        for k in ("name", "tags", "sentence", "count_tag", "described", "lora"):
+        for k in ("name", "tags", "sentence", "count_tag", "described", "lora", "override_tags"):
             if k in fields:
                 s[k] = fields[k]
         save_profile(p)
@@ -185,7 +185,8 @@ def new_deck(name: str, profile: str, template: str, include_sideboard: bool) ->
 
 
 def get_deck(did: str) -> dict | None:
-    return _read(config.DATA / "decks" / did / "deck.json")
+    d = _read(config.DATA / "decks" / did / "deck.json")
+    return sideboard.annotate(d) if d else d
 
 
 def save_deck(d: dict) -> dict:

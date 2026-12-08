@@ -118,7 +118,7 @@ def test_backs_on_the_outside_of_the_grid_bleed_5mm_past_the_cut(tmp_path):
         if outer:
             assert b[0].getpixel((x - 30, y + 500)) == (0, 255, 0)                                  # inside the bleed: the strip goes on
             assert b[0].getpixel((x - 70, y + 500)) == (255, 255, 255)                              # past 5 mm: plain paper again
-    assert export.duplex_pages(ps, "a4", turn="never", marks=False, back_bleed_mm=0)[1][0].tobytes() != b[0].tobytes()
+    assert export.duplex_pages(ps, "a4", turn="never", marks=False, bleed_mm=0)[1][0].tobytes() != b[0].tobytes()
 
 
 def test_with_a_gap_the_bleed_runs_into_the_white_space_and_stops_there(tmp_path):
@@ -181,21 +181,94 @@ def test_outside_bleed_is_capped_at_what_the_printer_can_reach(tmp_path):
     assert back[0].getpixel((x + 300, y - t - 6)) == (255, 255, 255)                              # past the printer's limit: nothing
 
 
-def test_guides_run_through_the_gaps_but_not_between_touching_cards(tmp_path):
+def test_a_plain_border_is_carried_on_as_its_colour_and_art_is_mirrored(tmp_path):
+    """A black-bordered card (35 px border) must not show a ghost of its frame in the bleed; a card whose edge is busy art keeps the mirror."""
+    lay = export.best_layout("letter", turn="never")
+    cw, ch = lay.card
+    bordered = Image.new("RGB", (cw, ch), (200, 50, 50))
+    ImageDraw.Draw(bordered).rectangle((0, 0, cw - 1, ch - 1), outline=(0, 0, 0), width=35)
+    stripes = Image.new("RGB", (cw, ch))
+    sd = ImageDraw.Draw(stripes)
+    for x in range(0, cw, 5):
+        sd.rectangle((x, 0, x + 4, ch), fill=(255, 0, 0) if (x // 5) % 2 else (0, 0, 255))
+    pb, ps_ = tmp_path / "bordered.png", tmp_path / "stripes.png"
+    bordered.save(pb)
+    stripes.save(ps_)
+    x, y = export.back_cell(lay, 2, "long")                                                       # the back in the top-left corner of the block
+    assert abs(x - lay.origin[0]) <= 2 and abs(y - lay.origin[1]) <= 2
+    f, b = export.duplex_pages([(make(tmp_path, n, "f"), pb) for n in range(9)], "letter", turn="never", marks=False)
+    assert b[0].getpixel((x - 50, y + 500)) == (0, 0, 0)                                          # 50 px out: past the 35 px border, still black (a mirror would be red)
+    assert b[0].getpixel((x - 30, y - 10)) == (0, 0, 0)                                           # the corner too
+    assert b[0].getpixel((x + 400, y - 10)) == (0, 0, 0)                                          # and the top edge
+    f, b = export.duplex_pages([(make(tmp_path, n, "f"), ps_) for n in range(9)], "letter", turn="never", marks=False)
+    assert b[0].getpixel((x - 10, y + 500)) == stripes.getpixel((9, 500))                         # art: the mirror carries the stripes on
+    assert b[0].getpixel((x - 3, y + 500)) == stripes.getpixel((2, 500))
+
+
+def test_fronts_bleed_too_and_bleed_and_cut_lines_can_be_switched_off(tmp_path):
+    green = Image.new("RGB", (750, 1050), (0, 0, 255))
+    ImageDraw.Draw(green).rectangle((0, 0, 39, 1049), fill=(0, 255, 0))
+    gp = tmp_path / "greenfront.png"
+    green.save(gp)
+    lay = export.best_layout("a4", turn="never")
+    x, y = lay.cell(0)                                                                              # the front in the top-left corner of the block
+    ps = [(gp, make(tmp_path, n, "b")) for n in range(9)]
+    f, b = export.duplex_pages(ps, "a4", turn="never", marks=False)
+    assert f[0].getpixel((x - 30, y + 500)) == (0, 255, 0) and f[0].getpixel((x - 70, y + 500)) == (255, 255, 255)      # the front's bleed: 5 mm, then paper
+    off, _ = export.duplex_pages(ps, "a4", turn="never", marks=False, bleed_mm=0)
+    assert off[0].getpixel((x - 30, y + 500)) == (255, 255, 255)                                    # bleed off: bare paper
+    lone = export.sheets([gp] * 9, "a4", turn="never", marks=False, bleed_mm=5.0)[0]                # the fronts-only PDF too
+    assert lone.getpixel((x - 30, y + 500)) == (0, 255, 0)
+    assert export.sheets([gp] * 9, "a4", turn="never", marks=False)[0].getpixel((x - 30, y + 500)) == (255, 255, 255)
+    on = export.duplex_pages(ps, "a4", turn="never", marks=True)[0][0].crop((0, 0, lay.page[0], 60))        # cut lines: dashes in the top margin, or none
+    no = export.duplex_pages(ps, "a4", turn="never", marks=False)[0][0].crop((0, 0, lay.page[0], 60))
+    assert on.getextrema()[0][0] < 200 and no.getextrema() == ((255, 255),) * 3
+
+
+def test_milk_back_uses_no_ink_outside_the_bottle_and_is_centred(tmp_path, monkeypatch):
+    from proxy_forge import config
+    monkeypatch.setattr(config, "DATA", tmp_path)
+    assert "milk" in {b["id"] for b in backs.FUNNY}
+    im = backs.funny("milk")
+    w, h = im.size
+    for box in ((0, 0, w, 150), (0, h - 150, w, h), (0, 0, 120, h), (w - 120, 0, w, h)):             # the whole outer margin is bare paper
+        assert im.crop(box).getextrema() == ((255, 255),) * 3
+    x0, y0, x1, y1 = im.convert("L").point(lambda v: 255 if v < 250 else 0).getbbox()
+    assert abs((x0 + x1) / 2 - w / 2) < 30 and abs((y0 + y1) / 2 - h / 2) < 30                      # the drawing sits in the middle of the card
+    p = tmp_path / "milk.png"
+    im.save(p)                                                                                       # and its bleed on a sheet is bare paper too
+    lay = export.best_layout("letter", turn="never")
+    x, y = export.back_cell(lay, 2, "long")
+    f, b = export.duplex_pages([(make(tmp_path, n, "f"), p) for n in range(9)], "letter", turn="never", marks=False)
+    assert b[0].getpixel((x - 40, y + 500)) == (255, 255, 255) and b[0].getpixel((x - 30, y - 10)) == (255, 255, 255)
+
+
+def test_cut_lines_are_an_overlay_through_the_whole_grid(tmp_path):
     ps = pairs(tmp_path, 6)
     lay = export.best_layout("letter", turn="never", gap_mm=3.0)
     f, b = export.duplex_pages(ps, "letter", turn="never", gap_mm=3.0, marks=True)
-    ink = (17, 17, 17)
-    x = lay.origin[0] + (lay.card[0] + lay.gap) - 3                                                # just left of the second column, in the gap
-    y = lay.origin[1] + lay.card[1] + lay.gap - 3                                                  # just above the second row, in the gap
-    for pg in (f[0], b[0]):
-        assert pg.getpixel((x, lay.origin[1] + 5)) == ink and pg.getpixel((lay.origin[0] + 5, y)) == ink
-        assert pg.getpixel((lay.origin[0] + 5, lay.origin[1] + 5)) != ink                         # the card itself is untouched
-    a4 = export.best_layout("a4", turn="never")                                                    # no gap: no guides on the pictures
+    from PIL import ImageColor
+    ink = ImageColor.getrgb(export.MARK_INK)
+    off = 1 + export.MARK_W // 2
+    x = lay.origin[0] + (lay.card[0] + lay.gap) - off                                              # just left of the second column, in the gap
+    y = lay.origin[1] + lay.card[1] + lay.gap - off                                                # just above the second row, in the gap
+    assert f[0].getpixel((x, lay.origin[1] + 5)) == ink and f[0].getpixel((lay.origin[0] + 5, y)) == ink      # the front: lines through the gaps
+    assert f[0].getpixel((lay.origin[0] + 5, lay.origin[1] + 5)) != ink                                     # the card itself is untouched
+    assert b[0].getpixel((x, lay.origin[1] + 5)) != ink and b[0].getpixel((lay.origin[0] + 5, y)) != ink    # the back: none inside the grid ...
+    assert b[0].crop((0, 0, lay.page[0], 40)).getextrema()[0][0] < 200                                     # ... only the lines out in the margin
+    a4 = export.best_layout("a4", turn="never")                                                    # no gap: a line down each shared edge, over the pictures
     on = export.duplex_pages(ps, "a4", turn="never", marks=True)[0][0]
     off = export.duplex_pages(ps, "a4", turn="never", marks=False)[0][0]
-    box = (a4.origin[0], a4.origin[1], a4.origin[0] + 3 * a4.card[0], a4.origin[1] + 3 * a4.card[1])
-    assert on.crop(box).tobytes() == off.crop(box).tobytes()
+    x = a4.origin[0] + a4.card[0]                                                                  # the edge between the first and second column
+    assert on.getpixel((x, a4.origin[1] + 5)) == ink and off.getpixel((x, a4.origin[1] + 5)) != ink
+    mid = (a4.origin[0] + a4.card[0] // 2, a4.origin[1] + a4.card[1] // 2)
+    assert on.getpixel(mid) == off.getpixel(mid)                                                   # the card itself is untouched
+    # the lines outside the block are drawn over the bleed, not hidden under it: a mark 0.7-2 mm above the first column's edge, inside the 5 mm of bleed
+    assert on.getpixel((x, a4.origin[1] - 15)) == ink
+    back = export.duplex_pages(ps, "a4", turn="never", marks=True)[1][0]                          # the back page: the margin lines over its bleed, none down the shared edges
+    assert back.getpixel((x, a4.origin[1] - 15)) == ink and back.getpixel((x, a4.origin[1] + 5)) != ink
+    only = export.sheets([make(tmp_path, 0, "f")] * 9, "a4", turn="never", marks=True, bleed_mm=5.0)[0]       # and on the fronts-only sheets
+    assert only.getpixel((x, a4.origin[1] - 15)) == ink and only.getpixel((x, a4.origin[1] + 5)) == ink
 
 
 def test_bad_flip_is_refused(tmp_path):

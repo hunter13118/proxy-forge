@@ -1,5 +1,6 @@
 // Forge: the AI-art door. Style, templates and the people (photos -> description -> LoRA). Moved as it was from the single-file page; only the imports are new.
 import { $, S, h, api, pic, remember, recall, debounce, fail, follow, emit } from "./core.js";
+import { shotsControl } from "./shots.js";
 
 // ----------------------------------------------------------------------------------------------------------------------------------------------------- templates
 export async function loadTemplates() {
@@ -32,26 +33,51 @@ export async function loadProfiles() {
 export function renderProfile() {
   const p = S.profile;
   $("direction").value = p.direction || "";
+  if (p.lora && ![...$("lora").options].some((o) => o.value === p.lora)) $("lora").append(h("option", { value: p.lora }, p.lora));
   $("lora").value = p.lora || "";
   $("lora-strength").value = p.lora_strength ?? 0.8;
   $("cartoon-on").checked = p.cartoon_pass !== false;
   $("cartoon-strength").value = p.cartoon_strength ?? 0.4;
   $("cartoon-tags").value = p.cartoon_tags || "";
   showCartoon();
+  $("canvas").value = p.canvas || "roomy";
+  renderShots();
   $("subjects").replaceChildren(...p.subjects.map(subjectEl));
 }
-const saveProfile = debounce(async () => {
+let shotsFor = "";
+async function renderShots() {                                                    // the camera tags of the style (every card)
+  const p = S.profile, sig = p.id + "|" + JSON.stringify(p.shots || []);
+  if (sig === shotsFor && $("shots-style").firstChild) return;
+  shotsFor = sig;
+  const ctl = await shotsControl({ value: p.shots || [], onChange: (ids) => { S.profile.shots = ids; shotsFor = S.profile.id + "|" + JSON.stringify(ids); saveProfile("shots"); shotsNote(); } });
+  if (S.profile === p) $("shots-style").replaceChildren(ctl);
+  shotsNote();
+}
+const shotsNote = () => { const n = ((S.profile && S.profile.shots) || []).length; $("shots-box").querySelector("summary small").textContent = n ? `${n} on` : "none on"; };
+// Only the field that was touched is sent: sending the whole form could write back a LoRA the list had not finished loading ("none"), silently switching the style LoRA off.
+const num = (el, fallback) => { const v = parseFloat(el.value); return Number.isNaN(v) ? fallback : v; };
+const FIELDS = {
+  direction: () => $("direction").value, lora: () => $("lora").value, lora_strength: () => num($("lora-strength"), 0.8),
+  shots: () => S.profile.shots || [], canvas: () => $("canvas").value,
+  cartoon_pass: () => $("cartoon-on").checked, cartoon_strength: () => num($("cartoon-strength"), 0.4), cartoon_tags: () => $("cartoon-tags").value,
+};
+let dirty = new Set(), dirtyProfile = null;
+const flush = debounce(async () => {
+  const pid = dirtyProfile, names = [...dirty];
+  dirty = new Set();
+  if (!pid || !names.length) return;
   try {
-    S.profile = await api(`/api/profiles/${S.profile.id}`, { method: "PATCH", json: {
-      direction: $("direction").value, lora: $("lora").value, lora_strength: parseFloat($("lora-strength").value) || 0.8,
-      cartoon_pass: $("cartoon-on").checked, cartoon_strength: parseFloat($("cartoon-strength").value) || 0.4, cartoon_tags: $("cartoon-tags").value } });
+    const p = await api(`/api/profiles/${pid}`, { method: "PATCH", json: Object.fromEntries(names.map((n) => [n, FIELDS[n]()])) });
+    if (S.profile && S.profile.id === pid) S.profile = p;
+    emit("profile", p);
   } catch (e) { fail(e); }
 });
+const saveProfile = (...names) => { dirtyProfile = S.profile.id; names.forEach((n) => dirty.add(n)); flush(); };
 function showCartoon() {
   $("cartoon-val").textContent = $("cartoon-strength").value;
   $("cartoon-opts").style.display = $("cartoon-on").checked ? "" : "none";
 }
-async function refreshProfile() { S.profile = await api(`/api/profiles/${S.profile.id}`); renderProfile(); }
+async function refreshProfile() { S.profile = await api(`/api/profiles/${S.profile.id}`); renderProfile(); emit("profile", S.profile); }
 
 function subjectEl(s) {
   const pid = S.profile.id;
@@ -128,22 +154,32 @@ function loraEl(s, pid) {
   }
   const pick = (file) => api(`${base}/lora`, { method: "PATCH", json: { file } }).then(refreshProfile).catch(fail);
   const ckpts = h("select", { onchange: (e) => pick(e.target.value) }, lo.checkpoints.map((f, i) => h("option", { value: f, selected: f === lo.file }, f.endsWith("-final.safetensors") ? "final" : "checkpoint " + (i + 1))));
-  const strength = h("input", { type: "number", min: 0, max: 1.5, step: 0.1, value: lo.strength, onchange: (e) => api(`${base}/lora`, { method: "PATCH", json: { strength: parseFloat(e.target.value) } }).catch(fail) });
+  const setStrength = (v) => api(`${base}/lora`, { method: "PATCH", json: { strength: v } }).then((r) => { lo.strength = r.strength; emit("profile", S.profile); }).catch(fail);       // keep the page's copy in step with the saved one
+  const strength = h("input", { type: "number", min: 0, max: 1.5, step: 0.05, value: lo.strength, title: "How much of this person's LoRA is in the picture. It is a steep dial: most of the change happens between 0 and about 0.6, and above that the pictures barely change. Use Compare strengths to see where yours bites.", onchange: (e) => setStrength(parseFloat(e.target.value)) });
   const tests = h("div", { class: "tests" }, lo.checkpoints.map((f, i) => {
     const stem = f.replace(/\.safetensors$/, "");
     const im = pic(`${base}/lora/previews/${stem}.jpg?v=${Math.floor(lo.trained_at)}`, { alt: "" });
     im.onerror = () => { im.style.display = "none"; };
     return h("figure", { class: f === lo.file ? "on" : "", onclick: () => pick(f) }, im, h("figcaption", {}, f.endsWith("-final.safetensors") ? "final" : "#" + (i + 1)));
   }));
+  const levels = [0, 0.2, 0.4, 0.6, 0.8, 1].map((v) => {
+    const im = pic(`${base}/lora/previews/strength_${lo.file.replace(/\.safetensors$/, "")}_${v}.jpg?v=${Math.floor(lo.trained_at)}`, { alt: "" });
+    im.onerror = () => { im.style.display = "none"; };
+    const near = Math.abs((lo.strength ?? 0.8) - v) < 0.1;
+    return h("figure", { class: near ? "on" : "", title: `set the strength to ${v}`, onclick: () => setStrength(v).then(refreshProfile) }, im, h("figcaption", {}, String(v)));
+  });
   return h("div", { class: "lora" },
     h("div", { class: "desc" }, `LoRA trained on ${lo.images} photos (${lo.epochs} epochs). Used automatically for cards this person is in.`),
     h("div", { class: "row" }, h("div", { class: "grow" }, h("label", {}, "Checkpoint"), ckpts), h("div", { class: "narrow" }, h("label", {}, "Strength"), strength)),
     h("label", {}, "Reference photos, for comparing the tests below"),
     h("div", { class: "refs" }, s.photos.slice(0, 4).map((n) => pic(`/api/profiles/${pid}/subjects/${s.id}/photos/${n}`, { alt: "" }))),
     tests,
+    h("label", {}, "The same picture at different strengths (click one to use it)"),
+    h("div", { class: "tests" }, levels),
     slider.box,
     h("div", { class: "row wrap" },
       h("button", { class: "ghost", onclick: async (e) => { e.target.disabled = true; try { follow(await api(`${base}/lora/preview`, { method: "POST" }), refreshProfile); } catch (err) { fail(err); e.target.disabled = false; } } }, "Compare checkpoints"),
+      h("button", { class: "ghost", title: "Draws one test picture at 0, 0.2, 0.4, 0.6, 0.8 and 1.0 with the chosen checkpoint, so you can see where this LoRA starts to take over.", onclick: async (e) => { e.target.disabled = true; try { follow(await api(`${base}/lora/strengths`, { method: "POST" }), refreshProfile); } catch (err) { fail(err); e.target.disabled = false; } } }, "Compare strengths"),
       train("Retrain"),
       h("button", { class: "ghost danger", onclick: async () => { if (confirm("Remove this person's LoRA?")) { await api(`${base}/lora`, { method: "DELETE" }); refreshProfile(); } } }, "Remove")));
 }
@@ -159,18 +195,20 @@ export function wireForge() {
     const p = await api("/api/profiles", { method: "POST", json: { name } });
     S.profiles.push(p); S.profile = p; $("profile").append(h("option", { value: p.id }, p.name)); $("profile").value = p.id; renderProfile();
   };
-  $("direction").oninput = saveProfile;
-  $("lora").onchange = saveProfile;
-  $("lora-strength").onchange = saveProfile;
-  $("cartoon-on").onchange = () => { showCartoon(); saveProfile(); };
-  $("cartoon-strength").oninput = () => { showCartoon(); saveProfile(); };
-  $("cartoon-tags").oninput = saveProfile;
+  $("direction").oninput = () => saveProfile("direction");
+  $("lora").onchange = () => saveProfile("lora");
+  $("lora-strength").onchange = () => saveProfile("lora_strength");
+  $("canvas").onchange = () => saveProfile("canvas");
+  $("cartoon-on").onchange = () => { showCartoon(); saveProfile("cartoon_pass"); };
+  $("cartoon-strength").oninput = () => { showCartoon(); saveProfile("cartoon_strength"); };
+  $("cartoon-tags").oninput = () => saveProfile("cartoon_tags");
   $("subject-new").onclick = async () => { const name = prompt("Their name (only used as a label)"); if (name) { await api(`/api/profiles/${S.profile.id}/subjects`, { method: "POST", json: { name } }); refreshProfile(); } };
 }
 
 export function fillLoras(s) {
   const sel = $("lora");
   const keep = S.profile ? S.profile.lora : "";
-  sel.replaceChildren(h("option", { value: "" }, "none"), ...s.loras.map((l) => h("option", { value: l }, l)));
+  const files = keep && !s.loras.includes(keep) ? [keep, ...s.loras] : s.loras;                      // a saved LoRA the studio does not list (yet) stays selected, never silently "none"
+  sel.replaceChildren(h("option", { value: "" }, "none"), ...files.map((l) => h("option", { value: l }, l + (s.loras.includes(l) ? "" : " (not found in the studio)"))));
   sel.value = keep || "";
 }

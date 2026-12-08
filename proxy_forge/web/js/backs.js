@@ -2,7 +2,7 @@
 import { $, S, h, api, pic, fail, follow, emit, on, toast } from "./core.js";
 
 let list = [];
-const cfgOf = (d) => ({ mode: "none", funny: "swirl", dfc: true, prompt: "", seed: 1, art: "", ...((d && d.back) || {}) });
+const cfgOf = (d) => ({ mode: "none", funny: "swirl", dfc: true, split: false, prompt: "", seed: 1, art: "", ...((d && d.back) || {}) });
 
 function tile(label, content, on_, click) {
   return h("div", { class: "tile" + (on_ ? " on" : ""), role: "button", tabindex: 0, onclick: click, onkeydown: (e) => { if (e.key === "Enter") click(); } }, content, label);
@@ -33,7 +33,8 @@ function render(force = false) {
   const mine = tile("My own picture", c.mode === "custom" ? pic(`/api/decks/${d.id}/back.jpg?v=${Date.now()}`, { alt: "" }) : h("div", { class: "none-tile" }, "+"), c.mode === "custom", () => $("back-file").click());
   const ai = tile("Drawn by the AI", c.mode === "ai" ? pic(`/api/decks/${d.id}/back.jpg?v=${Date.now()}`, { alt: "" }) : h("div", { class: "none-tile" }, "✦"), c.mode === "ai", () => { $("back-ai").hidden = false; $("back-prompt").focus(); });
   $("back-tiles").replaceChildren(none, ...tiles, mine, ai);
-  $("back-dfc").checked = c.dfc;
+  $("back-dfc").checked = c.dfc && !c.split; $("back-dfc").disabled = c.split;                 // the split setting ends it: no face is the back of another
+  $("back-split").checked = c.split;
   $("back-prompt").value = $("back-prompt").value || c.prompt || "";
   $("back-seed").value = c.seed;
   $("back-ai").hidden = $("back-ai").hidden && c.mode !== "ai";
@@ -53,6 +54,7 @@ export function wireBacks() {
   document.querySelector('.step[data-view="source"]').addEventListener("click", show);
   show();
   $("back-dfc").onchange = () => S.deck && api(`/api/decks/${S.deck.id}/back`, { method: "PUT", json: { dfc: $("back-dfc").checked } }).then((r) => follow(r.job, refresh)).catch(fail);
+  $("back-split").onchange = () => S.deck && api(`/api/decks/${S.deck.id}/back`, { method: "PUT", json: { split: $("back-split").checked } }).then((r) => follow(r.job, refresh)).catch(fail);
   $("back-file").onchange = async () => {
     const f = $("back-file").files[0];
     if (!f || !S.deck) return;

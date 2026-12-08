@@ -210,20 +210,31 @@ class Printings:
         db.row_factory = sqlite3.Row
         return db
 
-    def tokens_named(self, name: str) -> list[dict]:
-        """Every printing of every token called `name` (a face name works), newest first. Several different tokens share a name (Insect, Soldier ...): they differ in oracle id."""
+    def tokens_named(self, name: str, oracle_id: str = "") -> list[dict]:
+        """Every printing of every token called `name`, newest first. Several different tokens share a name (Treasure, Insect, Soldier ...): they differ in oracle id, and all of them are here.
+        The name is the token's whole name: "Treasure" is the Treasure tokens, never "Vampire // Treasure" (a double-faced token only answers to its face names when no token has that
+        exact name). `oracle_id` adds that one token's own printings (a face of a double-faced token that is already in a deck)."""
+        n = _norm(name)
+        tail = " order by released_at desc, set_code, cn_num"
         with self._db() as db:
-            q = "select * from printings where is_token=1 and oracle_id in (select oracle_id from token_names where name_norm=?) order by released_at desc, set_code, cn_num"
-            return [dict(r) for r in db.execute(q, (_norm(name),))]
+            rows = [dict(r) for r in db.execute("select * from printings where is_token=1 and name_norm=?" + tail, (n,))]
+            if not rows:
+                rows = [dict(r) for r in db.execute("select * from printings where is_token=1 and oracle_id in (select oracle_id from token_names where name_norm=?)" + tail, (n,))]
+            if oracle_id and not any(r["oracle_id"] == oracle_id for r in rows):
+                rows += [dict(r) for r in db.execute("select * from printings where is_token=1 and oracle_id=?" + tail, (oracle_id,))]
+            return rows
 
-    def token_card(self, name: str, set_code: str = "", number: str = "", prefer_sets: list[str] | None = None) -> dict | None:
+    def token_card(self, name: str, set_code: str = "", number: str = "", prefer_sets: list[str] | None = None, match=None) -> dict | None:
         """The Scryfall card (as a dict) a deck-list token line means. A stated set and number win; then the sets in `prefer_sets`; then the commonest token of that name (the one with the
-        most printings), in its newest good scan. None when no token has that name."""
+        most printings), in its newest good scan. None when no token has that name. `match` (a function of the Scryfall card: `tokens.matcher`) keeps only the tokens it accepts: the line said
+        what kind it wants, and when no token is that kind the answer is None."""
         if set_code and number:
             p = self.by_set_cn(set_code, number)
-            if p and p["is_token"]:
+            if p and p["is_token"] and (match is None or match(json.loads(p["json"]))):
                 return json.loads(p["json"])
         cands = self.tokens_named(name)
+        if match is not None:
+            cands = [p for p in cands if match(json.loads(p["json"]))]
         if not cands:
             return None
         if set_code:
@@ -241,11 +252,11 @@ class Printings:
         best.sort(key=lambda p: (rank.get(p["image_status"], 0), p["released_at"] or ""), reverse=True)
         return json.loads(best[0]["json"])
 
-    def token_variants(self, name: str) -> list[dict]:
+    def token_variants(self, name: str, oracle_id: str = "") -> list[dict]:
         """Like `variants`, over every token called `name` (they are different tokens, one per oracle id), grouped by illustration and look."""
         rank = {"highres_scan": 3, "lowres": 2, "placeholder": 1, "missing": 0}
         groups: dict[tuple, list[dict]] = {}
-        for p in self.tokens_named(name):
+        for p in self.tokens_named(name, oracle_id):
             groups.setdefault((p["illustration_id"] or p["id"], p["treatment"], p["oracle_id"]), []).append(p)
         out = []
         for (ill, t, oid), ps in groups.items():
@@ -290,6 +301,11 @@ class Printings:
         for p in self.for_oracle(oid):
             mine.setdefault(p["set_code"], []).append(p)
         return [p for c in order for p in sorted(mine.get(c, []), key=lambda p: (p["cn_num"], p["cn"]))]
+
+    def by_id(self, pid: str) -> dict | None:
+        with self._db() as db:
+            r = db.execute("select * from printings where id=?", (pid,)).fetchone()
+        return dict(r) if r else None
 
     def by_set_cn(self, set_code: str, cn: str) -> dict | None:
         with self._db() as db:

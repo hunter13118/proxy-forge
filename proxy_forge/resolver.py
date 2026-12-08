@@ -13,7 +13,7 @@ from datetime import date
 
 from .printings import Printings
 
-DEFAULT_POLICY = {"source": "forge", "sets": [], "family": True, "treatment": "regular", "pins": True, "fallback": "nearest", "vary_basics": True,
+DEFAULT_POLICY = {"source": "forge", "sets": [], "family": True, "treatment": "regular", "pins": True, "fallback": "nearest", "vary_basics": True, "priority": [],
                   "vault": {"currency": "usd", "basis": "median", "foil": True, "serialized": False, "guard": True}, "print": "scan"}
 STATUS_RANK = {"highres_scan": 3, "lowres": 2, "placeholder": 0, "missing": 0}
 SEPARATE = {"transform", "modal_dfc", "double_faced_token", "reversible_card"}
@@ -83,7 +83,7 @@ def pool(pr: Printings, unit: dict, oid: str) -> list[dict]:
     """Every printing a card may take. A token: its own printings, else any token of the same name (the same token is often a different oracle card in each set)."""
     own = pr.for_oracle(oid)
     if unit.get("is_token"):
-        return own + [p for p in pr.tokens_named(unit.get("name", "")) if p["oracle_id"] != oid]
+        return own + [p for p in pr.tokens_named(unit.get("name", ""), oid) if p["oracle_id"] != oid]
     return own
 
 

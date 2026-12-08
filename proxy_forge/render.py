@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageMath, ImageOps
 
 from . import config
 
@@ -98,7 +99,7 @@ def list_templates() -> list[dict]:
 
 def stamp() -> float:
     """When the drawing code or any template last changed: cards drawn before this are out of date and get drawn again the next time they are asked for."""
-    files = [Path(__file__).resolve()] + [p for d in template_dirs() if d.is_dir() for p in d.glob("*.json")]
+    files = [Path(__file__).resolve(), Path(__file__).with_name("stamps.py")] + [p for d in template_dirs() if d.is_dir() for p in d.glob("*.json")]
     files += [p for p in (PROJECT_FONTS / "mana.ttf", PROJECT_FONTS / "beleren.ttf", PROJECT_FONTS / "mplantin.ttf") if p.is_file()]
     return max(p.stat().st_mtime for p in files)
 
@@ -110,8 +111,115 @@ def get_template(tid: str) -> dict:
     return t
 
 
-def art_shape(tpl: dict) -> str:
-    """Which picture shape to ask the model for, from the template's art window."""
+# The printed token frame (Magic's own tokens: the picture fills a thin frame in the card's colour, a pill-shaped name plate on top in white lettering, a pale type plate, a pale rules box
+# over the picture's foot and a silver power and toughness plate), in the border styles that real token printings have (Scryfall's token cards: black 3200, borderless 20, silver 17,
+# white 4). "deck" (not here) leaves tokens in the deck's own template.
+TOKEN_BORDERS = {
+    "black": {"label": "Black border", "border_fill": "#0b0b0b", "footer_ink": "#cfcfcf"},
+    "white": {"label": "White border", "border_fill": "#f3f2ec", "footer_ink": "#555555"},
+    "silver": {"label": "Silver border", "border_fill": "#a9afb6", "footer_ink": "#262a2e"},
+    "borderless": {"label": "Borderless", "border_fill": "#0b0b0b", "footer_ink": "#e8e8e8", "bleed": True, "frame_box": [0, 0, 750, 1050]},
+}
+TOKEN_FRAME = {"id": "token", "name": "Printed token", "style": "token", "frame_box": [33, 35, 684, 980], "art_box": [39, 41, 672, 583], "name_box": [41, 47, 668, 72],
+               "type_box": [40, 624, 670, 66], "text_box": [46, 690, 658, 280], "pt_box": [583, 949, 124, 66], "ink": "#101010", "name_ink": "#ffffff", "name_shadow": True, "name_align": "center",
+               "plate_pad": 20, "text_min": 17, "text_pad": 20, "flavor": False, "footer_xy": [375, 1034]}
+
+
+def token_template(border: str = "black") -> dict:
+    """The printed token frame with one of the `TOKEN_BORDERS`."""
+    b = TOKEN_BORDERS.get(border) or TOKEN_BORDERS["black"]
+    return {**TOKEN_FRAME, **{k: v for k, v in b.items() if k != "label"}, "border": border if border in TOKEN_BORDERS else "black"}
+
+
+def textless(tpl: dict, unit: dict) -> bool:
+    """A card with nothing to put in its rules box (a vanilla creature, a token with no abilities)."""
+    flavor = (unit.get("flavor_text") or "").strip() if tpl.get("flavor", True) else ""
+    return not (unit.get("oracle_text") or "").strip() and not flavor
+
+
+# Magic's own type sizes on a 750 px wide card, measured from printed cards (Scryfall scans, scaled to 750 wide) by fitting the real fonts to the printed words: the type line in Beleren
+# 33 (cap height 23 px), the name's capital 41, rules text in MPlantin 37 (cap height 26 px; "Counter target creature spell." is 479 px wide), power and toughness in Beleren 33.
+MAGIC_SIZES = {"name_size": 41, "type_size": 33, "text_size": 37, "pt_size": 33}
+BOX_MODES = ("fit", "custom", "template")
+BOX_GROWTH = 150                                                                              # a custom box may be this much taller than the template's
+
+
+def desc_mode(unit: dict) -> tuple[str, int]:
+    """How this card's description box is sized: "fit" (as tall as its text, none at all with no text), "custom" (a height of the owner's choosing), "template" (the template's own box), or
+    "legacy" (the default for a card printed from a real card's art: the template's box, left out only when there is no text). `unit["desc_box"]` is the owner's choice for the card, or
+    for the deck (the engine puts the right one there); tokens and AI-art cards are "fit" unless it says otherwise."""
+    s = unit.get("desc_box") or {}
+    mode = s.get("mode")
+    if mode not in BOX_MODES:
+        mode = "fit" if (unit.get("is_token") or unit.get("art_source", "forge") == "forge") else "legacy"
+    return mode, max(0, int(s.get("height") or 0))
+
+
+PT_OVERLAP = 16                                                                               # how far the power and toughness box overlaps the foot of the description box
+
+
+def _foot(tpl: dict, pt: bool) -> int:
+    """Where the description box ends. With power and toughness it runs down behind that box, which overlaps its corner (as on a printed creature); without, it takes the place the power and
+    toughness box would have had, down to the bottom of the card's frame."""
+    px, py, pw, ph = tpl["pt_box"]
+    return py + PT_OVERLAP if pt else py + ph
+
+
+def _with_box(tpl: dict, h: int, pv: int, pt: bool) -> dict:
+    """The template with its description box `h` tall (0: no box), ending at `_foot`. The type line sits just above the box (at the foot of the card when there is no box) and the picture runs
+    down to it, where the template's picture does not already fill the card."""
+    t = dict(tpl, box_h=h, text_pad_v=pv)
+    bx, by, bw, bh = tpl["text_box"]
+    tx, ty, tw, tbh = tpl["type_box"]
+    ax, ay, aw, ah = tpl["art_box"]
+    foot = _foot(tpl, pt)
+    if h <= 0:
+        t["textless"] = True
+        ny = foot - tbh
+        reach = ny + tbh // 2                                                                 # under the type plate
+    else:
+        t["text_box"] = [bx, foot - h, bw, h]
+        ny = foot - h - (by - (ty + tbh)) - tbh
+        reach = ny - (ty - (ay + ah))                                                         # the template's own gap between picture and type line
+    t["type_box"] = [tx, ny, tw, tbh]
+    if ay + ah < 1000:
+        t["art_box"] = [ax, ay, aw, max(60, reach - ay)]
+    return t
+
+
+def layout(tpl: dict, unit: dict) -> dict:
+    """The template as it is used for this card (see `desc_mode`). A box as tall as its text, or no box and the picture down to a type line at the foot, like a printed token."""
+    if tpl.get("box_h") is not None:
+        return tpl
+    if unit.get("is_token") or unit.get("art_source", "forge") == "forge":
+        tpl = {**tpl, **MAGIC_SIZES}                                                          # tokens and AI-art cards are set in Magic's own sizes
+    mode, height = desc_mode(unit)
+    bx, by, bw, bh = tpl["text_box"]
+    pad = tpl.get("text_pad", 18)
+    pv = min(pad, 12)
+    pt = _has_pt(unit)
+    most = _foot(tpl, pt) - by                                                                # as tall as from the template's box top to the foot
+    if mode == "template":
+        return dict(tpl, box_h=bh)
+    empty = textless(tpl, unit)
+    if mode == "legacy":
+        return _with_box(tpl, 0, pv, pt) if empty else tpl
+    if mode == "fit":
+        if empty:
+            return _with_box(tpl, 0, pv, pt)
+        _, th, _ = _text_fit(tpl, unit, bw - 2 * pad, most - 2 * pad)
+        return _with_box(tpl, min(most, math.ceil(th) + 2 * pv), pv, pt)
+    if height <= 0 or empty:
+        return _with_box(tpl, 0, pv, pt)
+    lo = int(tpl.get("text_min", 16))
+    least = math.ceil(layout_text(tpl, [((unit.get("oracle_text") or "").strip(), False)], bw - 2 * pad, lo)[1]) + 2 * pv      # never thinner than the text at its smallest size
+    return _with_box(tpl, max(least, min(height, most + BOX_GROWTH)), pv, pt)
+
+
+def art_shape(tpl: dict, unit: dict | None = None) -> str:
+    """Which picture shape to ask the model for, from the template's art window (a card with no rules text has a taller one)."""
+    if unit is not None:
+        tpl = layout(tpl, unit)
     _, _, w, h = tpl["art_box"]
     r = w / h
     return "landscape" if r > 1.15 else "portrait" if r < 0.87 else "square"
@@ -263,6 +371,8 @@ def fit_line(tpl: dict, text: str, kind: str, max_w: float, size: int, min_size:
 def _chunks(text: str):
     """Rules text as a list of paragraphs; each is a list of unbreakable chunks (a word, or glued words and symbols such as '{T},'), each a list of ('w'|'s', text) parts."""
     paras = []
+    # Scryfall writes planeswalker costs with a true minus (U+2212, "−1: ..."); MPlantin has no glyph for it (it draws as blank, leaving only the "1"), so use the en dash, which every body face has.
+    text = text.replace("−", "–")
     for para in text.split("\n"):
         chunks = []
         for word in para.split():
@@ -338,14 +448,11 @@ def draw_lines(img, d, tpl, lines, x: float, y: float, size: int, fill, shadow: 
         cy += lh
 
 
-def draw_body(img, d, tpl: dict, unit: dict, fill, shadow: bool) -> None:
-    x, y, w, h = tpl["text_box"]
-    pad = tpl.get("text_pad", 18)
-    iw, ih = w - 2 * pad, h - 2 * pad
+def _text_fit(tpl: dict, unit: dict, iw: float, ih: float):
+    """(lines, height, font size) of the rules text (and the flavour, when it fits too) in a space `iw` x `ih`: the largest size down to the template's smallest that fits."""
     oracle = (unit.get("oracle_text") or "").strip()
     flavor = (unit.get("flavor_text") or "").strip() if tpl.get("flavor", True) else ""
     hi, lo = int(tpl.get("text_size", 30)), int(tpl.get("text_min", 16))
-    chosen = None
     for with_flavor in ([True, False] if flavor else [False]):
         paras = [(oracle, False)] if oracle else []
         if with_flavor:
@@ -353,15 +460,21 @@ def draw_body(img, d, tpl: dict, unit: dict, fill, shadow: bool) -> None:
         for s in range(hi, lo - 1, -1):
             lines, th = layout_text(tpl, paras, iw, s)
             if th <= ih:
-                chosen = (lines, th, s)
-                break
-        if chosen:
-            break
-    if not chosen:
-        lines, th = layout_text(tpl, [(oracle, False)], iw, lo)
-        chosen = (lines, th, lo)
-    lines, th, s = chosen
-    draw_lines(img, d, tpl, lines, x + pad, y + pad + max(0, (ih - th) / 2), s, fill, shadow)
+                return lines, th, s
+    lines, th = layout_text(tpl, [(oracle, False)], iw, lo)
+    return lines, th, lo
+
+
+def draw_body(img, d, tpl: dict, unit: dict, fill, shadow: bool) -> None:
+    x, y, w, h = tpl["text_box"]
+    pad = tpl.get("text_pad", 18)
+    pv = tpl.get("text_pad_v", pad)
+    iw, ih = w - 2 * pad, h - 2 * pv
+    lines, th, s = _text_fit(tpl, unit, iw, ih)
+    dx = 0.0
+    if len(lines) == 1 and len(lines[0][0]) == 1:                                           # a lone word ("Flying" on a Drake token): in the middle of the box, not at its left edge
+        dx = max(0.0, (iw - sum(wd for _, _, _, wd in lines[0][0][0])) / 2)
+    draw_lines(img, d, tpl, lines, x + pad + dx, y + pv + max(0, (ih - th) / 2), s, fill, shadow)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------- styles
@@ -410,10 +523,61 @@ def trim_margins(im: Image.Image) -> Image.Image:
     return im.crop((box[0] + 2, box[1] + 2, box[2] - 2, box[3] - 2))
 
 
+MAX_ZOOM = 6.0
+DEFAULT_CROP = {"x": 0.5, "y": 0.3, "zoom": 1.0}                                            # centred, a little toward the top where faces live; zoom 1 shows all the picture can
+
+
+def clean_crop(c) -> dict:
+    """A crop as it may be saved: {x, y} where the window sits in the room the picture leaves it (0 = left / top, 1 = right / bottom) and `zoom` (1 = the picture just fills the window)."""
+    c = c if isinstance(c, dict) else {}
+    num = lambda k: min(1.0, max(0.0, float(c.get(k, DEFAULT_CROP[k]))))
+    return {"x": round(num("x"), 4), "y": round(num("y"), 4), "zoom": round(min(MAX_ZOOM, max(1.0, float(c.get("zoom", 1.0)))), 3)}
+
+
+def crop_to(im: Image.Image, size: tuple[int, int], crop: dict | None = None) -> Image.Image:
+    """`im` fitted to a window of `size`, framed by `crop` (see `clean_crop`): zoomed in by `zoom`, and moved around in what that leaves of the picture."""
+    c = clean_crop(crop)
+    tw, th = size
+    sw, sh = im.size
+    base = max(tw / sw, th / sh) * c["zoom"]
+    vw, vh = tw / base, th / base
+    left, top = (sw - vw) * c["x"], (sh - vh) * c["y"]
+    # Float rounding can put the window a hair outside the picture (a picture with exactly the window's proportions at zoom 1: top = -6.8e-14), and PIL refuses a negative offset.
+    left, top = min(max(0.0, left), sw - 1.0), min(max(0.0, top), sh - 1.0)
+    return im.resize(size, Image.LANCZOS, box=(left, top, min(float(sw), left + vw), min(float(sh), top + vh)))
+
+
+def art_rect(tpl: dict, unit: dict) -> tuple[int, int, int, int]:
+    """Where, in card pixels, the picture of this card is seen: (x, y, width, height); the whole card for a full-bleed template."""
+    t = layout(tpl, unit)
+    if t.get("style") == "fullart" or t.get("bleed"):
+        return 0, 0, W, H
+    return tuple(int(v) for v in t["art_box"])
+
+
+def art_window(tpl: dict, unit: dict) -> tuple[int, int]:
+    """The size, in card pixels, of the window the picture of this card is seen through."""
+    return art_rect(tpl, unit)[2:]
+
+
+def card_overlay(unit: dict, tpl: dict) -> Image.Image:
+    """The card without its picture, as an RGBA layer to lay over the picture: the frame, plates, text and anything translucent drawn on the picture, with the picture's window clear. Found by
+    drawing the card over a black and over a white picture: what is drawn at a pixel is `a * colour + (1 - a) * picture`, so the two drawings give `a` and `colour` exactly."""
+    black = render(unit, Image.new("RGB", (W, H), (0, 0, 0)), tpl).convert("RGB")
+    white = render(unit, Image.new("RGB", (W, H), (255, 255, 255)), tpl).convert("RGB")
+    sb, sw = black.split(), white.split()
+    diff = ImageMath.lambda_eval(lambda a: (a["r"] + a["g"] + a["b"]) / 3, r=ImageChops.subtract(sw[0], sb[0]).convert("F"), g=ImageChops.subtract(sw[1], sb[1]).convert("F"),
+                                 b=ImageChops.subtract(sw[2], sb[2]).convert("F"))
+    alpha = ImageMath.lambda_eval(lambda a: 255 - a["d"], d=diff).convert("L")                      # 255 where the card hides the picture, 0 where the picture shows
+    safe = ImageChops.lighter(alpha, Image.new("L", alpha.size, 1)).convert("F")
+    colour = [ImageMath.lambda_eval(lambda a: a["c"] * 255 / a["s"], c=c.convert("F"), s=safe).convert("L") for c in sb]
+    return Image.merge("RGBA", (*colour, alpha))
+
+
 def _art(unit, art, th, tpl, size):
     if art is None:
         return _placeholder(size, th, "art pending", tpl)
-    return ImageOps.fit(trim_margins(art), size, Image.LANCZOS, centering=(0.5, 0.3))     # crop toward the top: faces live there
+    return crop_to(trim_margins(art), size, unit.get("crop"))
 
 
 def _paste_rounded(img: Image.Image, src: Image.Image, box, radius: int) -> None:
@@ -457,10 +621,11 @@ def style_classic(img, unit, art, tpl, th):
     d.rectangle((ax - 1, ay - 1, ax + aw, ay + ah), outline=(255, 255, 255, 60), width=1)
     for key in ("name_box", "type_box"):
         _plate(img, tpl[key], 16, mix(th.plate, "#ffffff", 0.35), mix(th.plate, th.frame, 0.28), dark)
-    bx, by, bw, bh = tpl["text_box"]
-    _paste_rounded(img, _gradient((bw, bh), th.box, mix(th.box, th.frame, 0.12), vertical=True), (bx, by, bw, bh), 6)
-    d.rounded_rectangle((bx, by, bx + bw, by + bh), 6, outline=dark, width=3)
-    d.rounded_rectangle((bx + 5, by + 5, bx + bw - 5, by + bh - 5), 3, outline=(0, 0, 0, 35), width=1)
+    if not tpl.get("textless"):
+        bx, by, bw, bh = tpl["text_box"]
+        _paste_rounded(img, _gradient((bw, bh), th.box, mix(th.box, th.frame, 0.12), vertical=True), (bx, by, bw, bh), 6)
+        d.rounded_rectangle((bx, by, bx + bw, by + bh), 6, outline=dark, width=3)
+        d.rounded_rectangle((bx + 5, by + 5, bx + bw - 5, by + bh - 5), 3, outline=(0, 0, 0, 35), width=1)
     if _has_pt(unit):
         _plate(img, tpl["pt_box"], 12, mix(th.plate, "#ffffff", 0.3), mix(th.plate, th.frame, 0.35), "#050505")
 
@@ -472,7 +637,8 @@ def style_fullart(img, unit, art, tpl, th):
     img.paste(Image.new("RGB", (W, 110), (6, 6, 8)), (0, H - 110), _fade((W, 110), 0, 235))      # the small print at the foot needs a dark ground too
     d = ImageDraw.Draw(img, "RGBA")
     _rr(d, tpl["type_box"], 12, fill=(8, 8, 10, 205), outline=th.accent, width=2)
-    _rr(d, tpl["text_box"], 12, fill=(8, 8, 10, 175), outline=th.accent, width=2)
+    if not tpl.get("textless"):
+        _rr(d, tpl["text_box"], 12, fill=(8, 8, 10, 175), outline=th.accent, width=2)
     if _has_pt(unit):
         _rr(d, tpl["pt_box"], 14, fill=(8, 8, 10, 235), outline=th.accent, width=4)
 
@@ -485,7 +651,10 @@ def style_noir(img, unit, art, tpl, th):
     d.rounded_rectangle((ax, ay, ax + aw, ay + ah), 22, outline=th.accent, width=3)
     d.rounded_rectangle((10, 10, W - 11, H - 11), 34, outline=th.frame, width=4)
     _, ty, _, th_ = tpl["type_box"]
-    d.line((tpl["type_box"][0], ty + th_ + 2, tpl["type_box"][0] + tpl["type_box"][2], ty + th_ + 2), fill=th.accent, width=2)
+    if tpl.get("textless"):
+        _rr(d, tpl["type_box"], 14, fill=(16, 17, 20, 220), outline=th.accent, width=2)              # the type line sits on the picture now
+    else:
+        d.line((tpl["type_box"][0], ty + th_ + 2, tpl["type_box"][0] + tpl["type_box"][2], ty + th_ + 2), fill=th.accent, width=2)
     if _has_pt(unit):
         x, y, w, h = tpl["pt_box"]
         d.rounded_rectangle((x, y, x + w, y + h), 18, fill="#1b1d22", outline=th.accent, width=3)
@@ -509,12 +678,53 @@ def style_topframe(img, unit, art, tpl, th):
     dark = "#0a0a0d"
     _tint_panel(img, tpl["name_box"], 12, mix(dark, th.frame, 0.5), mix(dark, th.frame2, 0.5) if th.frame2 else None, 195, th.accent)
     _rr(d, tpl["type_box"], 12, fill=(8, 8, 10, 175), outline=th.accent, width=2)
-    _rr(d, tpl["text_box"], 10, fill=(8, 8, 10, 175), outline=th.accent, width=2)
+    if not tpl.get("textless"):
+        _rr(d, tpl["text_box"], 10, fill=(8, 8, 10, 175), outline=th.accent, width=2)
     if _has_pt(unit):
         _rr(d, tpl["pt_box"], 12, fill=(8, 8, 10, 175), outline=th.accent, width=2)
 
 
-STYLES = {"classic": style_classic, "fullart": style_fullart, "noir": style_noir, "topframe": style_topframe}
+def _pill(img, box, radius: int, edge: str, top: str, bottom: str, ring: int = 5) -> None:
+    """A plate with a coloured rim and a gradient face (the name and type plates of a printed token)."""
+    x, y, w, h = [int(v) for v in box]
+    ImageDraw.Draw(img, "RGBA").rounded_rectangle((x, y, x + w, y + h), radius, fill=edge)
+    _paste_rounded(img, _gradient((w - 2 * ring, h - 2 * ring), top, bottom, vertical=True), (x + ring, y + ring, w - 2 * ring, h - 2 * ring), max(2, radius - ring))
+    ImageDraw.Draw(img, "RGBA").rounded_rectangle((x, y, x + w, y + h), radius, outline=(0, 0, 0, 110), width=2)
+
+
+def style_token(img, unit, art, tpl, th):
+    """Magic's own token frame: the picture fills a thin frame in the card's colour inside the card's border (black, white, silver; or borderless: the picture runs to the card's edge)."""
+    d = ImageDraw.Draw(img, "RGBA")
+    d.rectangle((0, 0, W, H), fill=tpl.get("border_fill", "#0b0b0b"))
+    fx, fy, fw, fh = [int(v) for v in tpl["frame_box"]]
+    bleed = bool(tpl.get("bleed"))
+    edge = mix(th.frame, "#ffffff", 0.18)
+    dark = mix(th.frame, "#000000", 0.55)
+    body = _gradient((fw, fh), mix(th.frame, "#ffffff", 0.06), mix(th.frame, "#000000", 0.10), vertical=True)
+    if th.frame2:
+        body = Image.blend(body, _gradient((fw, fh), th.frame, th.frame2), 0.8)
+    _paste_rounded(img, body, (fx, fy, fw, fh), 0 if bleed else 26)
+    ax, ay, aw, ah = [int(v) for v in tpl["art_box"]]
+    if bleed:
+        img.paste(_art(unit, art, th, tpl, (W, H)), (0, 0))                                      # the whole card is picture; the plates sit on it
+        img.paste(Image.new("RGB", (W, 120), (6, 6, 8)), (0, H - 120), _fade((W, 120), 0, 215))
+    else:
+        _paste_rounded(img, _art(unit, art, th, tpl, (aw, ah)), (ax, ay, aw, ah), 14)
+        d.rounded_rectangle((fx, fy, fx + fw, fy + fh), 26, outline=mix(th.frame, "#000000", 0.7), width=3)
+    _pill(img, tpl["name_box"], 24, edge, mix(th.frame, "#000000", 0.50), mix(th.frame, "#000000", 0.22))
+    _pill(img, tpl["type_box"], 20, edge, mix(th.plate, "#ffffff", 0.45), th.plate)
+    if not tpl.get("textless"):
+        bx, by, bw, bh = tpl["text_box"]
+        d.rounded_rectangle((bx, by, bx + bw, by + bh), 12, fill=edge)
+        _tint_panel(img, (bx + 5, by + 5, bw - 10, bh - 10), 8, th.box, mix(th.box, th.frame, 0.1), 238, mix(th.frame, "#000000", 0.35))
+    if _has_pt(unit):
+        px, py, pw, ph = tpl["pt_box"]
+        d.rounded_rectangle((px, py, px + pw, py + ph), 18, fill="#8e949a")
+        _paste_rounded(img, _gradient((pw - 8, ph - 8), "#f7f8fa", "#b9bec4", vertical=True), (px + 4, py + 4, pw - 8, ph - 8), 14)
+        d.rounded_rectangle((px, py, px + pw, py + ph), 18, outline=(0, 0, 0, 120), width=2)
+
+
+STYLES = {"token": style_token, "classic": style_classic, "fullart": style_fullart, "noir": style_noir, "topframe": style_topframe}
 
 
 def _has_pt(unit: dict) -> bool:
@@ -523,9 +733,10 @@ def _has_pt(unit: dict) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------- the card
 
-def render(unit: dict, art: Image.Image | None, tpl: dict, *, scale: float = 1.0, footer: bool = True, footer_text: str | None = None) -> Image.Image:
-    """The finished card as an RGB picture, 750x1050 times `scale`."""
+def render(unit: dict, art: Image.Image | None, tpl: dict, *, scale: float = 1.0, footer: bool = False, footer_text: str | None = None) -> Image.Image:
+    """The finished card as an RGB picture, 750x1050 times `scale`. No footer line is drawn (the card fills the space it used to take); `footer=True` brings the old one back."""
     th = theme_for(unit)
+    tpl = layout(tpl, unit)
     img = Image.new("RGB", (W, H), "#0b0b0b")
     STYLES[tpl.get("style", "classic")](img, unit, art, tpl, th)
     d = ImageDraw.Draw(img, "RGBA")
@@ -539,18 +750,28 @@ def render(unit: dict, art: Image.Image | None, tpl: dict, *, scale: float = 1.0
     dia = min(nh * 0.56, 34)
     cost_left = draw_cost(img, tpl, unit.get("mana_cost", ""), nx + nw - pad + 2, ny + (nh - dia) / 2, dia) if unit.get("mana_cost") else nx + nw - pad
     f, name = fit_line(tpl, unit.get("name", ""), "title", cost_left - (nx + pad) - 10, tpl.get("name_size", 38), 18)
-    if tpl.get("name_shadow", shadow):
-        d.text((nx + pad + 1.5, ny + nh / 2 + 2), name, font=f, fill=(0, 0, 0, 210), anchor="lm")
-    d.text((nx + pad, ny + nh / 2 + 1), name, font=f, fill=tpl.get("name_ink", ink), anchor="lm")
+    if tpl.get("name_align") == "center" and not unit.get("mana_cost"):                              # a printed token's name is in the middle of its plate
+        f, name = fit_line(tpl, unit.get("name", ""), "title", nw - 2 * pad - 10, tpl.get("name_size", 38), 18)
+        if tpl.get("name_shadow", shadow):
+            d.text((nx + nw / 2 + 1.5, ny + nh / 2 + 2), name, font=f, fill=(0, 0, 0, 210), anchor="mm")
+        d.text((nx + nw / 2, ny + nh / 2 + 1), name, font=f, fill=tpl.get("name_ink", ink), anchor="mm")
+    else:
+        if tpl.get("name_shadow", shadow):
+            d.text((nx + pad + 1.5, ny + nh / 2 + 2), name, font=f, fill=(0, 0, 0, 210), anchor="lm")
+        d.text((nx + pad, ny + nh / 2 + 1), name, font=f, fill=tpl.get("name_ink", ink), anchor="lm")
 
     # type line
     tx, ty, tw, tbh = tpl["type_box"]
-    f, tl = fit_line(tpl, unit.get("type_line", ""), "title", tw - 2 * pad, tpl.get("type_size", 32), 16)
+    room = tw - 2 * pad
+    if tpl.get("textless") and _has_pt(unit):
+        room = min(room, tpl["pt_box"][0] - tx - pad - 8)                                           # the power and toughness box sits on the right end of the plate
+    f, tl = fit_line(tpl, unit.get("type_line", ""), "title", room, tpl.get("type_size", 32), 16)
     if shadow:
         d.text((tx + pad + 1.5, ty + tbh / 2 + 2), tl, font=f, fill=(0, 0, 0, 210), anchor="lm")
     d.text((tx + pad, ty + tbh / 2 + 1), tl, font=f, fill=tpl.get("type_ink", ink), anchor="lm")
 
-    draw_body(img, d, tpl, unit, body_ink, tpl.get("body_shadow", shadow and tpl.get("style") == "fullart"))
+    if not tpl.get("textless"):
+        draw_body(img, d, tpl, unit, body_ink, tpl.get("body_shadow", shadow and tpl.get("style") == "fullart"))
 
     if _has_pt(unit):
         px, py, pw, ph = tpl["pt_box"]
@@ -569,6 +790,9 @@ def render(unit: dict, art: Image.Image | None, tpl: dict, *, scale: float = 1.0
 SAMPLE = {"key": "sample#0", "name": "Ember-Hearted Wanderer", "mana_cost": "{2}{R}{G}", "type_line": "Legendary Creature — Elf Druid", "colors": ["R", "G"],
           "oracle_text": "Trample\n{T}: Add {R} or {G}.\nWhenever Ember-Hearted Wanderer attacks, it gets +1/+1 until end of turn for each land you control. (This is reminder text.)",
           "flavor_text": "\"The road remembers every footstep.\"", "power": "3", "toughness": "4"}
+
+
+SAMPLE_TOKEN = {"key": "token#0", "name": "Merfolk", "type_line": "Token Creature — Merfolk", "colors": ["U"], "oracle_text": "", "power": "1", "toughness": "1", "is_token": True}
 
 
 def sample_unit() -> dict:

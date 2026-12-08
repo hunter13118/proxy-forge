@@ -15,6 +15,11 @@ NEGATIVE = ("worst quality, low quality, blurry, jpeg artifacts, artist name, wa
             "frame, card frame, trading card, 2koma, 4koma, chibi, white background, white border, white margins, letterboxed, borders, empty space, framed picture")
 # Picture sizes Anima draws well, by the shape of the window a template asks for.
 SIZES = {"landscape": (1216, 832), "portrait": (832, 1216), "square": (1024, 1024)}
+# A roomier canvas (the default for new pictures): the window of a card is about 670 px wide, so these hold 2x to 3x its detail and a card can be framed tightly (the crop in the Loupe)
+# without the picture going soft. Same shapes as above, so the default framing shows everything the model drew.
+ROOMY = {"landscape": (1536, 1056), "portrait": (1056, 1536), "square": (1344, 1344)}
+CANVASES = {"standard": SIZES, "roomy": ROOMY}
+DEFAULT_CANVAS = "roomy"
 
 # What keeps a drawing a cartoon when a person's LoRA (trained on photos) pulls it toward a photograph: these words, plus a second pass through the plain model (engine.graph_params).
 CARTOON_TAGS = "cartoon, anime style, cel shading, flat color, bold lineart, vibrant colors, stylized"

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -13,7 +15,7 @@ from PIL import Image
 from pydantic import BaseModel
 from studio_kit import web_auth
 
-from . import backs, config, export, importers, lora_train, render, resolver, scans, store, vault
+from . import backs, config, export, force, importers, lora_train, prompts, render, resolver, scans, sideboard, store, tokens, vault
 from .studio import StudioError
 from .engine import Engine, art_path, card_png, card_thumb, safe
 
@@ -48,7 +50,19 @@ class ArtPolicyIn(BaseModel):
     fallback: str = "nearest"
     vary_basics: bool = True
     vault: dict = {}
+    priority: list[dict] = []                # ranking steps for Vault, see vault.normalize
     print: str = "scan"
+
+
+class ForceIn(BaseModel):
+    below: float | None = None               # rework cards whose art is worth less than this ...
+    outside: list[str] = []                  # ... or is not from these sets (and their children) ...
+    everything: bool = False                 # ... or every card
+    include_locked: bool = False             # cards hung by hand
+    include_ai: bool = False                 # cards that have AI art
+    priority: list[dict] = []                # what the new art must be, best first
+    vault: dict = {}                         # currency / foil / serialized, over the deck's own
+    keys: list[str] | None = None            # apply only to these cards
 
 
 class PrintingIn(BaseModel):
@@ -59,14 +73,27 @@ class BackIn(BaseModel):
     mode: str | None = None                 # none | mtg | funny | custom | ai
     funny: str | None = None
     dfc: bool | None = None
+    split: bool | None = None               # "I hate double-sided cards": every face a card of its own, a back face like a token
     prompt: str | None = None
     seed: int | None = None
+
+
+class SideboardPairsIn(BaseModel):
+    pairs: dict[str, str] = {}              # front card key -> the sideboard card on its back
 
 
 class DeckPatch(BaseModel):
     name: str | None = None
     profile: str | None = None
     template: str | None = None
+    desc_box: dict | None = None            # {"mode": "fit" | "custom" | "template", "height": px}: the description box of tokens and AI cards
+    token_frame: str | None = None          # "deck" (tokens in the deck's template) or a printed-token border: black, white, silver, borderless
+
+
+class DeckUpdateIn(BaseModel):
+    text: str
+    include_sideboard: bool | None = None
+    name: str | None = None
 
 
 class GenerateIn(BaseModel):
@@ -79,6 +106,25 @@ class UnitPatch(BaseModel):
     prompt: str | None = None
     seed: int | None = None
     subjects: list[str] | None = None
+    desc_box: dict | None = None            # this card's own description box ({"mode": "deck"} goes back to the deck's)
+    shots: list[str] | None = None          # this card's own camera tags (replacing the style's)
+    follow_shots: bool | None = None        # true: back to the style's
+    crop: dict | None = None                # how the picture is framed in its window: {x, y, zoom} ({} puts it back)
+    token_edit: dict | None = None          # a token's own details: {power, toughness, colors, type_line, oracle_text} ({} puts the token back as it was)
+
+
+def _desc_box(b: dict, per_card: bool) -> dict | None:
+    """A description-box choice as it may be saved: its mode (and for "custom" a height in px); None clears a card's own choice. Raises HTTPException when it is not one."""
+    mode = b.get("mode")
+    if per_card and mode == "deck":
+        return None
+    if mode not in render.BOX_MODES:
+        raise HTTPException(400, "the description box is fit, custom or template" + (", or deck" if per_card else ""))
+    try:
+        height = max(0, min(600, int(b.get("height") or 0)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "the height is a number of pixels")
+    return {"mode": mode, "height": height} if mode == "custom" else {"mode": mode}
 
 
 class ProfileIn(BaseModel):
@@ -93,6 +139,8 @@ class ProfilePatch(BaseModel):
     cartoon_pass: bool | None = None
     cartoon_strength: float | None = None
     cartoon_tags: str | None = None
+    shots: list[str] | None = None          # the camera / picture tags that are on for every card (prompts.SHOTS)
+    canvas: str | None = None               # "standard" or "roomy": how large pictures are drawn
 
 
 class SubjectIn(BaseModel):
@@ -163,6 +211,22 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
         render.render(render.sample_unit(), None, tpl, scale=0.48).save(buf, "JPEG", quality=88)
         return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/api/shots")
+    def shots():
+        return [{"id": g["id"], "label": g["label"], "one": g["one"], "items": [{"id": i[0], "label": i[1], "tags": i[2] + ((". " + i[3]) if len(i) > 3 else "")} for i in g["items"]]} for g in prompts.SHOTS]
+
+    @app.get("/api/token-frames")
+    def token_frames():
+        return [{"id": "deck", "label": "Same as the deck's template"}] + [{"id": k, "label": v["label"]} for k, v in render.TOKEN_BORDERS.items()]
+
+    @app.get("/api/token-frames/{style}/preview.jpg")
+    def token_frame_preview(style: str):
+        if style not in render.TOKEN_BORDERS:
+            raise HTTPException(404, "no such token frame")
+        buf = io.BytesIO()
+        render.render(render.SAMPLE_TOKEN, None, render.token_template(style), scale=0.4).save(buf, "JPEG", quality=88)
+        return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
     # --------------------------------------------------------------------------------------------------------------------------------------------------- profiles
     @app.get("/api/profiles")
     def profiles():
@@ -178,8 +242,13 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
 
     @app.patch("/api/profiles/{pid}")
     def profile_patch(pid: str, b: ProfilePatch):
+        fields = b.model_dump(exclude_none=True)
+        if "shots" in fields:
+            fields["shots"] = prompts.clean_shots(fields["shots"])
+        if "canvas" in fields and fields["canvas"] not in config.CANVASES:
+            raise HTTPException(400, "the picture size is " + " or ".join(config.CANVASES))
         try:
-            return store.update_profile(pid, b.model_dump(exclude_none=True))
+            return store.update_profile(pid, fields)
         except KeyError:
             raise HTTPException(404, "no such profile")
 
@@ -259,6 +328,15 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
             raise HTTPException(400, "train this person's LoRA first")
         return eng.preview_lora(pid, sid).public()
 
+    @app.post("/api/profiles/{pid}/subjects/{sid}/lora/strengths")
+    def lora_strengths(pid: str, sid: str):
+        """The same test picture at several strengths of the chosen checkpoint: where the LoRA starts to take over."""
+        p = _need(store.get_profile(pid), "no such profile")
+        s = _need(store.get_subject(p, sid), "no such subject")
+        if not s.get("lora"):
+            raise HTTPException(400, "train this person's LoRA first")
+        return eng.preview_lora(pid, sid, strengths=True).public()
+
     @app.patch("/api/profiles/{pid}/subjects/{sid}/lora")
     def lora_patch(pid: str, sid: str, b: LoraPatch):
         try:
@@ -301,9 +379,18 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
             store.update_deck(d["id"], lambda x: x.update(art_policy={**resolver.DEFAULT_POLICY, **b.art_policy}))
         return {"deck": d["id"], "job": eng.import_deck(d["id"], b.text).public()}
 
+    @app.post("/api/decks/{did}/update")
+    def deck_update(did: str, b: DeckUpdateIn):
+        """The list was edited (cards added, removed, recounted): read it into this same deck. Every card still in the list keeps its art, picks, prompt and settings."""
+        _need(store.get_deck(did), "no such deck")
+        if not b.text.strip():
+            raise HTTPException(400, "the deck list is empty")
+        return {"deck": did, "job": eng.update_deck_list(did, b.text, b.include_sideboard, (b.name or "").strip() or None).public()}
+
     @app.get("/api/decks/{did}")
     def deck_get(did: str):
-        return _need(store.get_deck(did), "no such deck")
+        d = _need(store.get_deck(did), "no such deck")
+        return {**d, "ai": eng.ai_status(d)}                                   # per AI card: what a redraw would use, and whether the picture predates the current settings
 
     @app.patch("/api/decks/{did}")
     def deck_patch(did: str, b: DeckPatch):
@@ -313,11 +400,18 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
                 render.get_template(fields["template"])
             except KeyError:
                 raise HTTPException(400, "no such template")
+        if "desc_box" in fields:
+            fields["desc_box"] = _desc_box(fields["desc_box"], False)
+            fields["desc_stamp"] = time.time()
+        if "token_frame" in fields:
+            if fields["token_frame"] != "deck" and fields["token_frame"] not in render.TOKEN_BORDERS:
+                raise HTTPException(400, "the token frame is deck, " + ", ".join(render.TOKEN_BORDERS))
+            fields["desc_stamp"] = time.time()                                       # a new frame is as good as a new template: the cards are drawn again
         try:
             store.update_deck(did, lambda d: d.update(fields))
         except KeyError:
             raise HTTPException(404, "no such deck")
-        return {"job": eng.render_deck(did).public()} if "template" in fields else {"ok": True}
+        return {"job": eng.render_deck(did).public()} if {"template", "desc_box", "token_frame"} & set(fields) else {"ok": True}
 
     @app.delete("/api/decks/{did}")
     def deck_delete(did: str):
@@ -337,16 +431,99 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
     @app.patch("/api/decks/{did}/units/{key}")
     def unit_patch(did: str, key: str, b: UnitPatch):
         fields = b.model_dump(exclude_none=True)
+        if "subjects" in fields:
+            fields["subjects_manual"] = True                                          # ticked by hand: the people named in the card's `| art:` words no longer decide
+        clear = False
+        drop: list[str] = []
+        token_edit = fields.pop("token_edit", None)
+        if token_edit is not None:
+            try:
+                token_edit = tokens.clean_edit(token_edit)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            fields["desc_stamp"] = time.time()                                       # the card is drawn again with its new details
+        if "shots" in fields:
+            fields["shots"] = prompts.clean_shots(fields["shots"])
+        if fields.pop("follow_shots", False):
+            fields.pop("shots", None)
+            drop.append("shots")
+        if "crop" in fields:
+            if fields["crop"]:
+                try:
+                    fields["crop"] = render.clean_crop(fields["crop"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "the crop is x and y (0 to 1) and a zoom (1 or more)")
+            else:
+                del fields["crop"]
+                drop.append("crop")
+            fields["desc_stamp"] = time.time()                                       # the card is drawn again with its new framing
+        if "desc_box" in fields:
+            fields["desc_box"] = _desc_box(fields["desc_box"], True)
+            clear = fields["desc_box"] is None
+            fields["desc_stamp"] = time.time()
+            if clear:
+                del fields["desc_box"]
 
         def apply(d):
             if key not in d["units"]:
                 raise KeyError(key)
             d["units"][key].update(fields)
+            if token_edit is not None:
+                if not d["units"][key].get("is_token"):
+                    raise ValueError("only a token can be edited this way")
+                tokens.set_edit(d["units"][key], token_edit, reset=not token_edit)
+            if clear:
+                d["units"][key].pop("desc_box", None)
+            for f in drop:
+                d["units"][key].pop(f, None)
         try:
             store.update_deck(did, apply)
         except KeyError:
             raise HTTPException(404, "no such card")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if "desc_stamp" in fields or "crop" in drop:
+            if "desc_stamp" not in fields:
+                store.update_deck(did, lambda d: d["units"][key].update(desc_stamp=time.time()))
+            eng.render_unit(did, key)                                          # one card: quick, and the Loupe shows it at once
         return {"ok": True}
+
+    @app.get("/api/decks/{did}/units/{key}/frame")
+    def unit_frame(did: str, key: str):
+        """What the crop editor needs: the size of the card's picture window, the picture's own size and the crop now in force."""
+        d = _need(store.get_deck(did), "no such deck")
+        u = d["units"].get(key)
+        if u is None:
+            raise HTTPException(404, "no such card")
+        tpl, cu = eng.tpl_for(d, u), eng.card_unit(d, u)
+        rect = render.art_rect(tpl, cu)
+        src = eng.art_source_image(u)
+        return {"window": list(rect[2:]), "rect": list(rect), "card": [render.W, render.H], "source": list(src.size) if src else None, "crop": render.clean_crop(u.get("crop") or render.DEFAULT_CROP), "own": bool(u.get("crop")),
+                "max_zoom": render.MAX_ZOOM}
+
+    @app.get("/api/decks/{did}/units/{key}/overlay.png")
+    def unit_overlay(did: str, key: str):
+        """The card without its picture (frame, plates and text, the picture's window clear): the crop editor lays it over the picture, so the card is framed live on the card itself."""
+        d = _need(store.get_deck(did), "no such deck")
+        u = d["units"].get(key)
+        if u is None:
+            raise HTTPException(404, "no such card")
+        buf = io.BytesIO()
+        render.card_overlay(eng.card_unit(d, u), eng.tpl_for(d, u)).save(buf, "PNG")
+        return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/decks/{did}/units/{key}/art.jpg")
+    def unit_art(did: str, key: str):
+        """The card's AI picture as the crop sees it (blank margins already trimmed), at most 1800 px on its long side."""
+        d = _need(store.get_deck(did), "no such deck")
+        u = d["units"].get(key)
+        src = eng.art_source_image(u) if u else None
+        if src is None:
+            raise HTTPException(404, "this card has no picture of its own")
+        src.thumbnail((1800, 1800))
+        buf = io.BytesIO()
+        src.save(buf, "JPEG", quality=90)
+        return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/decks/{did}/cards/{key}.png")
     def card_full(did: str, key: str):
@@ -374,9 +551,9 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
 
     @app.get("/api/decks/{did}/export.pdf")
     def export_pdf(did: str, paper: str = "letter", copies: bool = True, size: str = "mtg", margin: float = 5.0, gap: float = 0.0, turn: str = "auto", marks: bool = True, skip_basics: bool = False,
-                   duplex: str = "none", flip: str = "long", part: str = "all", reverse_backs: bool = False, back_dx: float = 0.0, back_dy: float = 0.0, bleed: float = 5.0):
+                   duplex: str = "none", flip: str = "long", part: str = "all", reverse_backs: bool = False, back_dx: float = 0.0, back_dy: float = 0.0, bleed: float = 5.0, die: str = ""):
         d = _need(store.get_deck(did), "no such deck")
-        if paper not in export.PAPER or size not in export.CARD_MM or turn not in ("auto", "never", "always") or not 0 <= margin <= 30 or not 0 <= gap <= 20 or not 0 <= bleed <= 10:
+        if paper not in export.PAPER or size not in export.CARD_MM or turn not in ("auto", "never", "always") or not 0 <= margin <= 30 or not 0 <= gap <= 20 or not 0 <= bleed <= 10 or (die and die not in export.DIES):
             raise HTTPException(400, "bad print options")
         if duplex not in ("none", "auto", "manual") or flip not in export.FLIPS or part not in ("all", "fronts", "backs") or not -5 <= back_dx <= 5 or not -5 <= back_dy <= 5:
             raise HTTPException(400, "bad two-sided options")
@@ -386,9 +563,9 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
             if not pairs:
                 raise HTTPException(400, "no cards")
             if not any(b for _, b in pairs):
-                raise HTTPException(400, "this deck has no back yet: choose one in the Source step (Card backs)")
+                raise HTTPException(400, "this deck has no back yet: choose one in the Art step (Card backs)")
             try:
-                f, b = export.duplex_pages(pairs, paper, size, margin, gap, turn, marks, flip, back_dx, back_dy, back_bleed_mm=bleed)
+                f, b = export.duplex_pages(pairs, paper, size, margin, gap, turn, marks, flip, back_dx, back_dy, bleed_mm=bleed, die=die)
                 pdf = export.pages_pdf(export.duplex_order(f, b, duplex, part, reverse_backs))
             except ValueError as e:
                 raise HTTPException(400, str(e))
@@ -398,31 +575,35 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
         if not imgs:
             raise HTTPException(400, "no cards")
         try:
-            pdf = export.pdf_bytes(imgs, paper, size=size, margin_mm=margin, gap_mm=gap, turn=turn, marks=marks)
+            pdf = export.pdf_bytes(imgs, paper, size=size, margin_mm=margin, gap_mm=gap, turn=turn, marks=marks, bleed_mm=bleed, die=die)
         except ValueError as e:
             raise HTTPException(400, str(e))
         return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}-{paper}.pdf"'})
 
     @app.get("/api/layout")
-    def sheet_layout(paper: str = "letter", size: str = "mtg", margin: float = 5.0, gap: float = 0.0, turn: str = "auto"):
+    def sheet_layout(paper: str = "letter", size: str = "mtg", margin: float = 5.0, gap: float = 0.0, turn: str = "auto", die: str = ""):
         """How many cards fit on a page and how they sit, from the same function the PDF uses. The Press page draws its preview from this, so the two never disagree."""
-        if paper not in export.PAPER or size not in export.CARD_MM or turn not in ("auto", "never", "always") or not 0 <= margin <= 30 or not 0 <= gap <= 20:
+        if paper not in export.PAPER or size not in export.CARD_MM or turn not in ("auto", "never", "always") or not 0 <= margin <= 30 or not 0 <= gap <= 20 or (die and die not in export.DIES):
             raise HTTPException(400, "bad print options")
         try:
-            lay = export.best_layout(paper, size, margin, gap, turn)
+            lay = export.best_layout(paper, size, margin, gap, turn, die)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        w, h = export.CARD_MM[size]
+        w, h = export.DIES[die]["card_mm"][::-1] if die else export.CARD_MM[size]                              # a die's card is given lying down: back to portrait, turned again below
         room = [round(px / export.DPI * export.MM, 2) for px in export.block_room(lay, export._px(margin))]       # how much outside bleed the printer can reach: left, top, right, bottom
         return {"cols": lay.cols, "rows": lay.rows, "turned": lay.turned, "per_page": lay.per_page, "page_mm": list(export.PAPER_MM[paper]), "card_mm": [h, w] if lay.turned else [w, h],
-                "room_mm": room}
+                "room_mm": room, "gap_mm": round(lay.gap / export.DPI * export.MM, 2), "gap_y_mm": round(lay.gy / export.DPI * export.MM, 2), "die": die}
 
     @app.get("/api/duplex-test.pdf")
-    def duplex_test(paper: str = "letter", size: str = "mtg", flip: str = "long", turn: str = "auto", margin: float = 5.0, back_dx: float = 0.0, back_dy: float = 0.0):
+    def duplex_test(paper: str = "letter", size: str = "mtg", flip: str = "long", turn: str = "auto", margin: float = 5.0, back_dx: float = 0.0, back_dy: float = 0.0, die: str = ""):
         """Two pages for checking a printer: print both sides, hold it to the light."""
-        if paper not in export.PAPER or flip not in export.FLIPS or turn not in ("auto", "never", "always") or size not in export.CARD_MM:
+        if paper not in export.PAPER or flip not in export.FLIPS or turn not in ("auto", "never", "always") or size not in export.CARD_MM or (die and die not in export.DIES):
             raise HTTPException(400, "bad options")
-        return Response(export.pages_pdf(export.test_sheets(paper, size, margin, turn, flip, back_dx, back_dy)), media_type="application/pdf",
+        try:
+            pages = export.test_sheets(paper, size, margin, turn, flip, back_dx, back_dy, die)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return Response(export.pages_pdf(pages), media_type="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="duplex-test-{paper}-{flip}.pdf"'})
 
     # ----------------------------------------------------------------------------------------------------------------------------------------------------------- card backs
@@ -460,7 +641,7 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
     def deck_back_draw(did: str, b: BackIn):
         _need(store.get_deck(did), "no such deck")
         if b.seed is not None:
-            store.update_deck(did, lambda d: d.update(back={**eng.back_cfg(d), "seed": b.seed}))
+            store.update_deck(did, lambda d: d.update(back={**eng.back_cfg(d, raw=True), "seed": b.seed}))
         return {"job": eng.draw_back(did, b.prompt).public()}
 
     @app.post("/api/decks/{did}/back/custom")
@@ -485,6 +666,23 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
         with Image.open(p) as im:
             im.convert("RGB").resize((360, 504), Image.LANCZOS).save(buf, "JPEG", quality=88)
         return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/decks/{did}/sync-list")
+    def deck_sync_list(did: str):
+        """Write the art chosen by hand into the deck's list now (it also happens whenever a card is hung). Safe to repeat."""
+        _need(store.get_deck(did), "no such deck")
+        return eng.sync_list(did)
+
+    @app.put("/api/decks/{did}/sideboard-pairs")
+    def deck_sideboard_pairs(did: str, b: SideboardPairsIn):
+        """Which sideboard cards are printed back to back. The whole map is replaced; nothing needs redrawing."""
+        d = _need(store.get_deck(did), "no such deck")
+        try:
+            pairs = sideboard.validate(d, b.pairs, eng.back_cfg(d)["dfc"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        store.update_deck(did, lambda x: x.update(sb_pairs=pairs))
+        return {"pairs": pairs}
 
     @app.get("/api/decks/{did}/export.zip")
     def export_zip(did: str, copies: bool = False, bleed: bool = False):
@@ -559,6 +757,10 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
             raise HTTPException(400, "pick at least one set for Archive (or honor the sets stated in the deck list)")
         if pol["print"] not in ("scan", "template"):
             raise HTTPException(400, "print must be scan or template")
+        try:
+            pol["priority"] = vault.normalize(pol.get("priority"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         return {"job": eng.apply_policy(did, pol).public()}
 
     @app.get("/api/decks/{did}/units/{key}/printings")
@@ -567,24 +769,61 @@ def create_app(engine: Engine | None = None, clerk=None, tunnel_token: str | Non
         u = _need(d["units"].get(key), "no such card")
         pr = _index()
         oid = resolver.oracle_of(pr, u)
-        if oid is None:
+        if oid is None or tokens.is_custom(u):                                     # a token made from the list's words has no printings
             return {"variants": []}
         pol = resolver.policy_of(d)
         cur = (u.get("printing") or {}).get("id")
         out = []
         if u.get("is_token"):                                                  # every token of this name, in every set: they are different cards, and cost nothing
-            for v in pr.token_variants(u["name"]):
+            for v in pr.token_variants(u["name"], oid):
                 out.append({"treatment": v["treatment"], "illustration_id": v["illustration_id"], "amount": None, "finish": None, "current": any(p["id"] == cur for p in v["printings"]),
                             "best": v["best"]["id"], "printings": [{"id": p["id"], "set": p["set_code"], "cn": p["cn"], "released": p["released_at"], "status": p["image_status"],
                                                                     "current": p["id"] == cur} for p in v["printings"]]})
             return {"currency": pol["vault"]["currency"], "variants": out}
-        for v in vault.appraise(pr, oid, {**pol, "source": "vault"}):
-            ps = [p for p in pr.variants(oid) if p["treatment"] == v["treatment"] and p["illustration_id"] == v["illustration_id"]]
-            allp = ps[0]["printings"] if ps else [v["printing"]]
+        # The Loupe is where a card is chosen by hand, so it lists every printing that has a picture: the deck's Vault switches (serialized, gold border, only the Archive chain) rank
+        # cards automatically and must not hide anything here. Only printings Scryfall has no image for are left out, and counted.
+        ask = {**pol, "source": "vault", "priority": [], "vault": {**pol["vault"], "serialized": True, "odd": True, "scope": False}}
+        every = {(v["illustration_id"], v["treatment"]): v["printings"] for v in pr.variants(oid)}
+        no_image = sum(1 for ps in every.values() for p in ps if not resolver.usable(p))
+
+        def flags(p: dict) -> list[str]:
+            fx = []
+            if "serialized" in json.loads(p["promo_types"] or "[]"):
+                fx.append("serialized")
+            if p["border_color"] == "gold":
+                fx.append("gold border")
+            if p["oversized"]:
+                fx.append("oversized")
+            return fx
+        for v in vault.appraise(pr, oid, ask):
+            allp = [p for p in every.get((v["illustration_id"], v["treatment"]), [v["printing"]]) if resolver.usable(p)]
             out.append({"treatment": v["treatment"], "illustration_id": v["illustration_id"], "amount": v["amount"], "finish": v["finish"], "current": any(p["id"] == cur for p in allp),
                         "best": v["printing"]["id"], "printings": [{"id": p["id"], "set": p["set_code"], "cn": p["cn"], "released": p["released_at"], "status": p["image_status"],
-                                                                    "current": p["id"] == cur} for p in allp]})
-        return {"currency": pol["vault"]["currency"], "variants": out}
+                                                                    "current": p["id"] == cur, "flags": flags(p)} for p in allp]})
+        return {"currency": pol["vault"]["currency"], "variants": out, "hidden": {"no_image": no_image}, "index_date": vault.as_of(pr)}
+
+    def _force(did: str, b: ForceIn, keys: list[str] | None = None) -> dict:
+        d = _need(store.get_deck(did), "no such deck")
+        pol = resolver.policy_of(d)
+        pol["vault"] = {**pol["vault"], **b.vault}
+        try:
+            return force.plan(_index(), d, pol, {"below": b.below, "outside": b.outside, "everything": b.everything, "include_locked": b.include_locked, "include_ai": b.include_ai,
+                                                 "keys": keys}, b.priority)
+        except ValueError as e:                                                # ForceError, and vault.normalize's
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/decks/{did}/force-art/preview")
+    def force_preview(did: str, b: ForceIn):
+        """Which cards would change under this rule, and what they would hang on. Writes nothing."""
+        return _force(did, b)
+
+    @app.post("/api/decks/{did}/force-art")
+    def force_apply(did: str, b: ForceIn):
+        """Hang the previewed cards (only `keys`, when given) on their new art and lock them."""
+        plan = _force(did, b, b.keys)
+        if not plan["changes"]:
+            raise HTTPException(400, "nothing would change")
+        return {"job": eng.force_art(did, plan["changes"]).public(), "changes": len(plan["changes"])}
 
     @app.put("/api/decks/{did}/units/{key}/printing")
     def unit_printing(did: str, key: str, b: PrintingIn):

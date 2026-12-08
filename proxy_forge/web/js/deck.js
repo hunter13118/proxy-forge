@@ -1,5 +1,5 @@
 // I. The Threshold: paste or drop a deck list, a live ledger, the list of decks.
-import { $, S, h, api, remember, recall, fail, follow, emit, toast } from "./core.js";
+import { $, S, h, api, remember, recall, fail, follow, emit, on, toast } from "./core.js";
 
 const SECTION = { commander: "Commander", deck: "Main", main: "Main", mainboard: "Main", maindeck: "Main", sideboard: "Sideboard", side: "Sideboard", companion: "Sideboard", maybeboard: "Maybe", considering: "Maybe", tokens: "Tokens" };
 
@@ -32,13 +32,19 @@ export async function loadDecks(select) {
   sel.value = select || (S.deck ? S.deck.id : "");
 }
 
+let shownText = "";                                                  // the list as this page last put it in the box (the server rewrites it when art is picked)
+function showText(d) {
+  shownText = d.text || rebuiltList(d);
+  $("deck-text").value = shownText;
+}
+
 export async function openDeck(id) {
   if (!id) { S.deck = null; emit("deck", null); return; }
   S.deck = await api(`/api/decks/${id}`);
   remember("deck", id);
   if (S.deck.template) { S.template = S.deck.template; emit("template"); }
   $("deck-name").value = S.deck.name;
-  $("deck-text").value = S.deck.text || rebuiltList(S.deck);
+  showText(S.deck);
   $("deck-sb").checked = !!S.deck.include_sideboard;
   showLedger();
   emit("deck", S.deck);
@@ -65,7 +71,15 @@ async function viaImporter(form) {
   toast(`Read ${r.source}.` + (r.warnings.length ? " " + r.warnings.join(" ") : ""));
 }
 
-async function importDeck() {
+// With a deck open, the list in the box is that deck's: reading it again updates the deck in place (art kept). "Import as a new deck" makes a second one.
+const open = () => !!(S.deck && S.deck.id && $("deck-pick").value === S.deck.id);
+function syncImportButtons() {
+  $("deck-import").textContent = open() ? "Update this deck" : "Import deck";
+  $("deck-import-new").hidden = !open();
+  $("deck-update-note").hidden = !open();
+}
+
+async function importDeck(asNew) {
   if (/^https?:\/\/\S+$/.test($("deck-text").value.trim())) {                    // a link: Archidekt
     const f = new FormData(); f.append("url", $("deck-text").value.trim());
     try { await viaImporter(f); } catch (e) { return fail(e); }
@@ -74,15 +88,36 @@ async function importDeck() {
   if (!text) return toast("Paste a deck list first.", "bad");
   $("deck-import").disabled = true;
   try {
+    if (open() && !asNew) {
+      const id = S.deck.id, r = await api(`/api/decks/${id}/update`, { method: "POST", json: { text, include_sideboard: $("deck-sb").checked, name: $("deck-name").value } });
+      follow(r.job, async () => { await loadDecks(id); await openDeck(id); $("deck-import").disabled = false; emit("goto", "source"); });
+      return;
+    }
     const r = await api("/api/decks", { method: "POST", json: { name: $("deck-name").value || "My deck", text, profile: S.profile ? S.profile.id : "", template: S.template, include_sideboard: $("deck-sb").checked } });
     S.deck = { id: r.deck, order: [], units: {}, missing: [], template: S.template };
     follow(r.job, async () => { await loadDecks(r.deck); await openDeck(r.deck); $("deck-import").disabled = false; emit("goto", "source"); });
   } catch (e) { fail(e); $("deck-import").disabled = false; }
 }
 
+async function syncList() {
+  if (!S.deck) return toast("Open a deck first.", "bad");
+  try {
+    const r = await api(`/api/decks/${S.deck.id}/sync-list`, { method: "POST" });
+    if (r.note && !r.text) return toast(r.note, "bad");
+    S.deck = await api(`/api/decks/${S.deck.id}`); showText(S.deck); showLedger(); emit("deck", S.deck);
+    toast(r.cards ? `${r.cards} card${r.cards === 1 ? "" : "s"} you picked ${r.cards === 1 ? "is" : "are"} now in the list (${r.lines} line${r.lines === 1 ? "" : "s"} changed).${r.note ? " " + r.note + "." : ""}` : "No card has been picked by hand yet, so the list is as you pasted it.");
+  } catch (e) { fail(e); }
+}
+
 export function wireDeck() {
+  $("deck-sync").onclick = syncList;
+  on("deck", (d) => {                                                  // art was picked: show the rewritten list, unless it is being edited
+    if (d && d.id === (S.deck && S.deck.id) && d.text && d.text !== shownText && $("deck-text").value === shownText) { showText(d); showLedger(); }
+  });
   $("deck-text").addEventListener("input", showLedger);
-  $("deck-import").onclick = importDeck;
+  $("deck-import").onclick = () => importDeck(false);
+  $("deck-import-new").onclick = () => importDeck(true);
+  on("deck", syncImportButtons);
   $("deck-pick").onchange = () => openDeck($("deck-pick").value);
   $("deck-delete").onclick = async () => {
     if (S.deck && confirm(`Delete the deck "${S.deck.name}" and its cards?`)) { await api(`/api/decks/${S.deck.id}`, { method: "DELETE" }); S.deck = null; await loadDecks(); emit("deck", null); }

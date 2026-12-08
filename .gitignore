@@ -17,3 +17,6 @@ logs/
 fonts/beleren.ttf
 fonts/mplantin.ttf
 cloudflared/
+
+# deck lists name and describe real people: kept off the public repo
+decklists/

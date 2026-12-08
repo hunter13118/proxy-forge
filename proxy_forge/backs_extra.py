@@ -174,4 +174,45 @@ def draw_circuit() -> Image.Image:
     return B._finish(im)
 
 
-DRAW = {"pizza": draw_pizza, "cat": draw_cat, "bat": draw_bat, "gears": draw_gears, "synth": draw_synth, "d20": draw_d20, "circuit": draw_circuit}
+def draw_milk() -> Image.Image:
+    """A glass of milk in the middle of a plain white back: the background is paper, so no ink is used outside the drawing (and the white is carried on as the bleed)."""
+    from PIL import ImageChops, ImageFilter
+    from . import render
+    im = Image.new("RGB", (W * S, H * S), "#ffffff")
+    d = ImageDraw.Draw(im, "RGBA")
+    navy, blue, tint = "#1f3a5f", "#2f80c9", "#e3eefa"
+    cx, oy = W * S // 2, -59                                                # the drawing's middle line, and how far it is moved so the whole glass is centred on the card
+    y = lambda v: (v + oy) * S
+    half = lambda v, wall=0: 170 - 42 * (v - 330) / 520 - wall              # half the glass's width at height v: a tapered tumbler, 340 wide at the rim, 256 at the foot
+
+    def glass(wall: int, bottom: int) -> Image.Image:                       # the glass as a mask: `wall` px in from its outside, the base `bottom` px up from the foot
+        m = Image.new("L", im.size, 0)
+        md = ImageDraw.Draw(m)
+        r = 46 - wall                                                       # the foot is rounded, its last stretch straight up and down
+        yb = 850 - bottom
+        ys = yb - 2 * r
+        md.polygon([(cx - half(330, wall) * S, y(330)), (cx + half(330, wall) * S, y(330)), (cx + half(ys, wall) * S, y(ys)), (cx - half(ys, wall) * S, y(ys))], fill=255)
+        md.rounded_rectangle((cx - half(ys, wall) * S, y(ys), cx + half(ys, wall) * S, y(yb)), r * S, fill=255, corners=(False, False, True, True))      # only the foot's corners are round
+        return m
+    outer, inner = glass(0, 0), glass(14, 20)
+    level = Image.new("L", im.size, 0)
+    ImageDraw.Draw(level).rectangle((0, y(395), W * S, H * S), fill=255)
+    milk = ImageChops.darker(inner, level)                                  # the milk: inside the glass, below its surface
+    shade = Image.new("RGB", im.size, "#ffffff")
+    ImageDraw.Draw(shade).rectangle((cx + 60 * S, 0, cx + 220 * S, H * S), fill=tint)
+    im.paste(shade, mask=milk)                                              # the shadow side of the milk
+    im.paste(navy, mask=ImageChops.subtract(milk.filter(ImageFilter.MaxFilter(4 * S + 1)), milk))                                                                # the inside wall of the glass, drawn where the milk meets it
+    im.paste(navy, mask=ImageChops.subtract(outer.filter(ImageFilter.MaxFilter(14 * S + 1)), outer))                                                             # the outside of the glass
+    d.ellipse((cx - half(330) * S, y(316), cx + half(330) * S, y(344)), fill="#ffffff", outline=navy, width=5 * S)                                              # the rim, seen from above
+    d.ellipse((cx - (half(395) - 14) * S, y(380), cx + (half(395) - 14) * S, y(410)), fill=tint, outline=navy, width=4 * S)                                      # the milk's surface
+    d.rounded_rectangle((cx - 108 * S, y(695), cx + 108 * S, y(785)), 22 * S, fill=blue, outline=navy, width=5 * S)      # the label
+    d.text((cx, y(738)), "MILK", font=render.font({}, "title", 70 * S), fill="#ffffff", anchor="mm")
+    for sx in (-1, 1):                                                      # a face
+        B._disc(d, cx + sx * 50 * S, y(520), 16 * S, navy)
+        B._disc(d, cx + sx * 48 * S, y(514), 5 * S, "#ffffff")
+        B._disc(d, cx + sx * 92 * S, y(562), 20 * S, (255, 140, 150, 150))
+    d.arc((cx - 48 * S, y(530), cx + 48 * S, y(600)), 20, 160, fill=navy, width=7 * S)
+    return B._finish(im)
+
+
+DRAW = {"pizza": draw_pizza, "cat": draw_cat, "bat": draw_bat, "gears": draw_gears, "synth": draw_synth, "d20": draw_d20, "circuit": draw_circuit, "milk": draw_milk}
